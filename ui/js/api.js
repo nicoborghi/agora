@@ -72,6 +72,7 @@ const PATHS = {
   lock: '<rect x="3.5" y="7" width="9" height="7" rx="1.2"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>',
   refresh: '<path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13 2.5v3h-3"/>',
   chevron: '<path d="M4.5 6.5L8 10l3.5-3.5"/>',
+  play: '<path d="M5 3.2v9.6L12.8 8z" fill="currentColor"/>',
   search: '<circle cx="7" cy="7" r="4.2"/><path d="M10.2 10.2L14 14"/>',
   external: '<path d="M9 2.5h4.5V7"/><path d="M13.5 2.5L7.5 8.5"/><path d="M12 9.5v4H2.5V4h4"/>',
   back: '<path d="M10 3.5L5.5 8l4.5 4.5"/>',
@@ -89,6 +90,8 @@ const PATHS = {
   mail: '<rect x="2" y="3.5" width="12" height="9" rx="1.5"/><path d="M2.5 4.5 8 9l5.5-4.5"/>',
   plus: '<path d="M8 3v10M3 8h10"/>',
   info: '<circle cx="8" cy="8" r="6"/><path d="M8 7.2V11M8 4.9v.1"/>',
+  // Two stacked pictures: what was shared in a conversation (images, links, files).
+  shared: '<rect x="4.5" y="2" width="9.5" height="9" rx="1.5"/><path d="M2 5.2v7.3A1.5 1.5 0 0 0 3.5 14H11"/><circle cx="7.7" cy="5.2" r="1"/><path d="M14 9.2 11.2 6.4 6.6 11"/>',
   page: '<path d="M4 2.5h5.5L12.5 5.5v8H4z"/><path d="M9.5 2.5v3h3M6 8.5h4.5M6 10.8h3"/>',
   // Emoji picker categories.
   clock: '<circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.3 1.5"/>',

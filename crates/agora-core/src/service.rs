@@ -138,6 +138,39 @@ pub trait Service: Send + Sync {
         Err(ServiceError::Unsupported)
     }
 
+    /// The modifier that limits a server search to one conversation (`in:#name`), when the
+    /// service's search has one. Results are also filtered by conversation afterwards.
+    fn search_in(&self, _channel: &Channel) -> Option<String> {
+        None
+    }
+
+    /// Anyone in the workspace whose name matches, including people you never talked to.
+    async fn find_people(&self, _query: &str, _limit: u32) -> SResult<Vec<User>> {
+        Err(ServiceError::Unsupported)
+    }
+
+    /// Conversations in the workspace directory whose name or topic matches, joined or not.
+    async fn find_channels(&self, _query: &str, _limit: u32) -> SResult<Vec<DirectoryChannel>> {
+        Err(ServiceError::Unsupported)
+    }
+
+    /// Joins a public conversation; returns it as it now is.
+    async fn join_channel(&self, _channel_id: &str) -> SResult<Channel> {
+        Err(ServiceError::Unsupported)
+    }
+
+    /// Removes a link preview (`LinkPreview::id`) from one of your own messages, for everyone.
+    async fn remove_link_preview(&self, _channel_id: &str, _message_id: &str, _preview_id: &str) -> SResult<()> {
+        Err(ServiceError::Unsupported)
+    }
+
+    /// True when the service itself sends the new reply count of a thread's first message
+    /// with each reply (Slack): the engine then does not count replies itself, which would
+    /// count each one twice.
+    fn reports_reply_counts(&self) -> bool {
+        false
+    }
+
     /// Sets the signed-in user's status.
     async fn set_presence(&self, _presence: Presence) -> SResult<()> {
         Err(ServiceError::Unsupported)

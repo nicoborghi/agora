@@ -204,6 +204,27 @@ impl Channel {
     }
 }
 
+/// A conversation found in the workspace directory (Search → online), which you may not be in.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DirectoryChannel {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub topic: String,
+    #[serde(default)]
+    pub purpose: String,
+    #[serde(default)]
+    pub members: Option<u64>,
+    /// You are already in it.
+    #[serde(default)]
+    pub joined: bool,
+    #[serde(default)]
+    pub private: bool,
+    /// The team or section it belongs to, when the account spans several.
+    #[serde(default)]
+    pub group: String,
+}
+
 /// Favorite flag and service category of one conversation, as reported by the service.
 /// `None` leaves that part unchanged.
 #[derive(Debug, Clone)]
@@ -236,6 +257,8 @@ pub struct Profile {
     pub name: String,
     pub display_name: String,
     pub avatar_url: Option<String>,
+    /// The same picture at full size, for viewing it on its own.
+    pub avatar_full: Option<String>,
     /// Job title or position.
     pub title: String,
     pub email: String,
@@ -377,10 +400,17 @@ pub struct Attachment {
     /// file opens without a web login; `url` stays as the browser fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Length of a video or audio file, when the service tells it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinkPreview {
+    /// The service's id for this preview within its message (Slack attachment id), used to
+    /// remove it; empty when the service has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub url: String,
     #[serde(default)]
     pub title: String,

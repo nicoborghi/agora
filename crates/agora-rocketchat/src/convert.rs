@@ -223,6 +223,7 @@ pub fn message(acc: &str, server: &str, m: &Value, uid_of: &dyn Fn(&str) -> Stri
                 size: a["image_size"].as_u64().unwrap_or(0),
                 width: a["image_dimensions"]["width"].as_u64().map(|w| w as u32),
                 height: a["image_dimensions"]["height"].as_u64().map(|h| h as u32),
+                duration_ms: None,
                 name,
             });
             if let Some(desc) = non_empty(&a["description"]) {
@@ -256,6 +257,7 @@ pub fn message(acc: &str, server: &str, m: &Value, uid_of: &dyn Fn(&str) -> Stri
             let title = non_empty(&meta["ogTitle"]).or_else(|| non_empty(&meta["pageTitle"]))?;
             let image = non_empty(&meta["ogImage"]).filter(|i| i.starts_with("https://"));
             Some(LinkPreview {
+                id: String::new(),
                 url: non_empty(&u["url"])?,
                 title,
                 description: non_empty(&meta["ogDescription"]).or_else(|| non_empty(&meta["description"])).unwrap_or_default(),

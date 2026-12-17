@@ -1016,6 +1016,111 @@ impl Service for SlackService {
         Ok(out)
     }
 
+    fn search_in(&self, c: &Channel) -> Option<String> {
+        matches!(c.kind, ChannelKind::Public | ChannelKind::Private).then(|| format!("in:#{}", c.name))
+    }
+
+    /// Slack sends the thread's first message, with its new reply count, along with each reply.
+    fn reports_reply_counts(&self) -> bool {
+        true
+    }
+
+    /// The web client's people search (the whole workspace); the member list as fallback.
+    async fn find_people(&self, query: &str, limit: u32) -> SResult<Vec<User>> {
+        let team = self.st().team_id.clone();
+        let body = json!({ "token": self.creds.token, "query": query, "count": limit, "fuzz": 0, "uax29_tokenizer": false, "include_profile_only_users": true });
+        let found = match self.http.post(format!("https://edgeapi.slack.com/cache/{team}/users/search")).header("Cookie", self.cookie()).json(&body).send().await {
+            Ok(r) => check(r).await.ok().map(|v| {
+                v["results"].as_array().into_iter().flatten()
+                    .filter(|u| u["deleted"].as_bool() != Some(true))
+                    .map(|u| convert::user(&self.account_id, u))
+                    .collect::<Vec<User>>()
+            }),
+            Err(_) => None,
+        };
+        let users = match found {
+            Some(u) if !u.is_empty() => u,
+            _ => {
+                let q = query.to_lowercase();
+                let mut out = Vec::new();
+                let mut cursor = String::new();
+                for _ in 0..5 {
+                    let mut params = vec![("limit", "1000".to_string())];
+                    if !cursor.is_empty() {
+                        params.push(("cursor", cursor.clone()));
+                    }
+                    let v = self.api("users.list", &params).await?;
+                    for u in v["members"].as_array().into_iter().flatten().filter(|u| u["deleted"].as_bool() != Some(true)) {
+                        let user = convert::user(&self.account_id, u);
+                        if user.name.to_lowercase().contains(&q) || user.display_name.to_lowercase().contains(&q) {
+                            out.push(user);
+                        }
+                    }
+                    cursor = s(&v["response_metadata"]["next_cursor"]);
+                    if cursor.is_empty() || out.len() >= limit as usize {
+                        break;
+                    }
+                }
+                out.truncate(limit as usize);
+                out
+            }
+        };
+        self.learn(&users);
+        Ok(users)
+    }
+
+    /// Public channels of the workspace, joined or not, whose name, topic or purpose matches.
+    async fn find_channels(&self, query: &str, limit: u32) -> SResult<Vec<DirectoryChannel>> {
+        let q = query.to_lowercase().trim_start_matches('#').to_string();
+        let mut out = Vec::new();
+        let mut cursor = String::new();
+        for _ in 0..8 {
+            let mut params = vec![("types", "public_channel".to_string()), ("exclude_archived", "true".into()), ("limit", "1000".into())];
+            if !cursor.is_empty() {
+                params.push(("cursor", cursor.clone()));
+            }
+            let v = self.api("conversations.list", &params).await?;
+            for c in v["channels"].as_array().into_iter().flatten() {
+                let found = DirectoryChannel {
+                    id: s(&c["id"]),
+                    name: s(&c["name"]),
+                    topic: convert::from_slack(c["topic"]["value"].as_str().unwrap_or_default(), &|_| None).0,
+                    purpose: convert::from_slack(c["purpose"]["value"].as_str().unwrap_or_default(), &|_| None).0,
+                    members: c["num_members"].as_u64(),
+                    joined: c["is_member"].as_bool() == Some(true),
+                    private: false,
+                    group: String::new(),
+                };
+                let hay = format!("{} {} {}", found.name, found.topic, found.purpose).to_lowercase();
+                if !found.id.is_empty() && hay.contains(&q) {
+                    out.push(found);
+                }
+            }
+            cursor = s(&v["response_metadata"]["next_cursor"]);
+            if cursor.is_empty() || out.len() >= limit as usize {
+                break;
+            }
+        }
+        // Names that match first, then topic or purpose matches; bigger channels first.
+        out.sort_by_key(|c| (!c.name.to_lowercase().contains(&q), std::cmp::Reverse(c.members.unwrap_or(0))));
+        out.truncate(limit as usize);
+        Ok(out)
+    }
+
+    async fn join_channel(&self, channel_id: &str) -> SResult<Channel> {
+        self.api("conversations.join", &[("channel", channel_id.to_string())]).await?;
+        self.fetch_channel(channel_id).await
+    }
+
+    /// What the web client does for the × on a link preview of your own message.
+    async fn remove_link_preview(&self, channel_id: &str, message_id: &str, preview_id: &str) -> SResult<()> {
+        if preview_id.is_empty() {
+            return Err(ServiceError::Unsupported);
+        }
+        let params = [("channel", channel_id.to_string()), ("ts", message_id.to_string()), ("attachment", preview_id.to_string())];
+        self.api("chat.deleteAttachment", &params).await.map(drop)
+    }
+
     /// Slack has no "offline": Offline and Away both set away. DND snoozes notifications for an hour.
     async fn set_presence(&self, p: Presence) -> SResult<()> {
         match p {

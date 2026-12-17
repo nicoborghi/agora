@@ -362,6 +362,9 @@ async function reloadOpen() {
   const msgs = await invoke('get_messages', { account_id: a, channel_id: c, limit: Math.min(200, Math.max(PAGE, S.messages.length)) });
   if (!isOpen(a, c)) return;
   S.messages = msgs;
+  // A slow connection may have given a short first page: what came later can be scrolled to.
+  if (msgs.length >= PAGE) S.hasOlder = true;
+  S.opening = false;
   schedule('messages');
 }
 
@@ -777,13 +780,16 @@ async function openChannel(a, c) {
   schedule('header', 'sidebar', 'rail', 'panel', 'typing', 'messages', 'me', 'home');
   invoke('open_channel', { account_id: a, channel_id: c });
   const token = ++S.openToken;
+  S.opening = true;
   try {
     const msgs = await invoke('get_messages', { account_id: a, channel_id: c, limit: PAGE });
     if (token !== S.openToken) return;
     S.messages = msgs;
     S.hasOlder = msgs.length >= PAGE;
+    S.opening = false;
     renderMessages('open');
   } catch (e) {
+    if (token === S.openToken) { S.opening = false; schedule('messages'); }
     toast(String(e));
   }
   // On a phone the keyboard would cover half the conversation: it opens on a tap instead.
@@ -1414,19 +1420,17 @@ RENDER.header = function renderHeader() {
       <span class="svc-name">${esc(where)}</span><span class="topic" title="${esc(c.topic || '')}">${inlineMarkdown(c.topic || '')}</span></div>
     <button class="icon-btn ${c.starred ? 'on' : ''}" data-act="star" title="${c.starred ? 'Remove from favorites' : 'Add to favorites'}">${icon('star')}</button>
     ${MOBILE ? '' : `<button class="icon-btn" data-act="prefs" title="Notifications for this conversation${c.muted ? ' (off)' : ''}">${icon(c.muted ? 'bellOff' : 'bell')}</button>`}
-    <button class="icon-btn ${S.panel?.type === 'gallery' ? 'on' : ''}" data-act="gallery" title="Details: description, bookmarks, pins, images and links">${icon('info')}</button>
+    <button class="icon-btn ${S.panel?.type === 'gallery' ? 'on' : ''}" data-act="gallery" title="Details: description, members, bookmarks, pins">${icon('info')}</button>
+    <button class="icon-btn ${S.panel?.type === 'media' ? 'on' : ''}" data-act="media" title="Images, links and files">${icon('shared')}</button>
     ${peopleButton(c)}`;
 };
 
-/** A direct message's person, or a conversation's members. */
+/** A direct message's person (a conversation's members are in Details). */
 function peopleButton(c) {
   const peer = c.kind === 'dm' ? c.peers[0] : null;
-  if (peer) {
-    const on = S.panel?.type === 'person' && S.panel.u === peer.id;
-    return `<button class="icon-btn ${on ? 'on' : ''}" data-act="peer" title="Profile">${icon('person')}</button>`;
-  }
-  const on = S.panel?.type === 'members' && S.panel.c === c.id;
-  return `<button class="icon-btn ${on ? 'on' : ''}" data-act="members" title="Members">${icon('people')}</button>`;
+  if (!peer) return '';
+  const on = S.panel?.type === 'person' && S.panel.u === peer.id;
+  return `<button class="icon-btn ${on ? 'on' : ''}" data-act="peer" title="Profile">${icon('person')}</button>`;
 }
 
 const fmtTime = (ts) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -1484,13 +1488,79 @@ const fileKind = (name) => (/\.([a-z0-9]{1,5})$/i.exec(name || '')?.[1] || 'file
  */
 function attachmentsHtml(m) {
   if (!m.attachments?.length) return '';
-  return `<div class="attachments">${m.attachments.map((f) => ((f.mime || '').startsWith('image/')
+  return `<div class="attachments">${m.attachments.map((f) => isVideo(f) && filePath(f, m.account_id) ? videoCardHtml(f, m.account_id) : ((f.mime || '').startsWith('image/')
     // A GIF's thumbnail is a still frame: the file itself is shown, so it moves.
     ? `<img src="${esc(isGif(f) ? f.url : f.thumb_url || f.url)}" data-full="${esc(f.url)}" alt="${esc(f.name)}" loading="lazy">`
     : `<button class="file-card" data-file="${esc(filePath(f, m.account_id))}" data-mime="${esc(f.mime || '')}" data-name="${esc(f.name)}" data-href="${esc(f.url)}" title="Open ${esc(f.name)}">
         ${f.thumb_url ? `<img class="file-thumb" src="${esc(f.thumb_url)}" alt="" loading="lazy">` : pdfThumbHtml(f, m.account_id)}
         <span class="file-line"><span class="file-kind">${esc(fileKind(f.name))}</span><span class="file-name">${esc(f.name)}</span>
         <span class="file-size">${esc(fmtSize(f.size))}</span></span></button>`)).join('')}</div>`;
+}
+
+// ------------------------------------------------------------ videos
+
+const isVideo = (f) => (f.mime || '').startsWith('video/') || /\.(mp4|m4v|mov|webm)$/i.test(f.name || '');
+const fmtDuration = (ms) => { const s = Math.round(ms / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+
+/**
+ * A video in a message: its first frame (when the service has one) with a play button, its
+ * length and name. Nothing is downloaded until it is played; it then plays right there.
+ */
+function videoCardHtml(f, a) {
+  const path = filePath(f, a);
+  const ratio = f.width && f.height ? `${f.width} / ${f.height}` : '16 / 9';
+  const meta = [f.duration_ms ? fmtDuration(f.duration_ms) : '', fmtSize(f.size)].filter(Boolean).join(' · ');
+  return `<div class="video-card" data-vid="${esc(`${a} ${path}`)}" data-src="${esc(`${MEDIA_ORIGIN}/${a}/~video${path}`)}" style="aspect-ratio:${ratio}">
+    ${f.thumb_url ? `<img class="poster" src="${esc(f.thumb_url)}" alt="" loading="lazy">` : ''}
+    <button class="play" data-act="play-video" title="Play ${esc(f.name)}">${icon('play')}</button>
+    <span class="video-meta"><span class="file-name">${esc(f.name)}</span>${meta ? `<span>${esc(meta)}</span>` : ''}</span></div>`;
+}
+
+/** Plays a video card in place: the file is downloaded once, then streamed from the disk. */
+function playVideo(card) {
+  if (card.classList.contains('playing')) return;
+  card.classList.add('playing', 'loading');
+  const v = document.createElement('video');
+  v.controls = true;
+  v.autoplay = true;
+  v.preload = 'auto';
+  v.src = card.dataset.src;
+  v.addEventListener('canplay', () => card.classList.remove('loading'), { once: true });
+  v.addEventListener('error', () => {
+    card.classList.remove('loading', 'playing');
+    card.classList.add('failed');
+    v.remove();
+    toast('This video could not be played here: open it with the file button.', 4000);
+  }, { once: true });
+  card.querySelector('.play')?.remove();
+  card.appendChild(v);
+}
+
+/** Playing videos survive a redraw of the list around them (new messages, reactions...). */
+function keepPlaying(box) {
+  const live = new Map();
+  box.querySelectorAll('.video-card.playing').forEach((el) => live.set(el.dataset.vid, el));
+  return live;
+}
+function restorePlaying(box, live) {
+  if (!live.size) return;
+  box.querySelectorAll('.video-card').forEach((el) => {
+    const old = live.get(el.dataset.vid);
+    if (old) { el.replaceWith(old); live.delete(el.dataset.vid); }
+  });
+}
+
+/** A profile picture on its own over the app (no zoom): click or Esc closes it. */
+function quickView(src) {
+  if (!src) return;
+  const v = document.createElement('div');
+  v.className = 'quick-view';
+  v.innerHTML = `<img src="${esc(src)}" alt="">`;
+  const close = () => { v.remove(); document.removeEventListener('keydown', key, true); };
+  const key = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+  v.addEventListener('click', close);
+  document.addEventListener('keydown', key, true);
+  document.body.appendChild(v);
 }
 
 /** An animated picture: a .gif file, or one from a GIF site. */
@@ -1585,10 +1655,36 @@ async function openFile(a, el) {
   }
 }
 
+// Link previews hidden in Agora only (someone else's message, or a service that cannot remove them).
+const hiddenPreviews = new Set(load('hidden-previews') || []);
+const previewKey = (m, l) => `${m.account_id}|${m.channel_id}|${m.id}|${l.url}`;
+
 function linksHtml(m) {
   if (!S.settings?.link_previews || !m.links?.length) return '';
-  return m.links.map((l) => `<div class="link-card"><a class="t" href="${esc(l.url)}" data-url="${esc(l.url)}">${esc(l.title || l.url)}</a>
-    ${l.description ? `<div class="d">${esc(l.description)}</div>` : ''}${l.image_url ? `<img src="${esc(l.image_url)}" data-full="${esc(l.image_url)}" loading="lazy" alt="">` : ''}</div>`).join('');
+  return m.links.map((l, i) => {
+    if (hiddenPreviews.has(previewKey(m, l))) return '';
+    const everyone = m.is_self && l.id && account(m.account_id)?.kind === 'slack';
+    return `<div class="link-card"><button class="link-x" data-act="remove-preview" data-li="${i}" title="${everyone ? 'Remove preview' : 'Hide preview'}">${icon('close')}</button>
+      <a class="t" href="${esc(l.url)}" data-url="${esc(l.url)}">${esc(l.title || l.url)}</a>
+      ${l.description ? `<div class="d">${esc(l.description)}</div>` : ''}${l.image_url ? `<img src="${esc(l.image_url)}" data-full="${esc(l.image_url)}" loading="lazy" alt="">` : ''}</div>`;
+  }).join('');
+}
+
+/** The × of a link preview: removes it for everyone (your own Slack message) or hides it here. */
+async function removePreview(m, i) {
+  const l = m.links?.[i];
+  if (!l) return;
+  const hideHere = () => { hiddenPreviews.add(previewKey(m, l)); save('hidden-previews', [...hiddenPreviews].slice(-2000)); schedule('messages', 'panel'); };
+  if (m.is_self && l.id && account(m.account_id)?.kind === 'slack') {
+    try {
+      await invoke('remove_link_preview', { account_id: m.account_id, channel_id: m.channel_id, message_id: m.id, preview_id: l.id });
+      m.links = m.links.filter((x) => x !== l);
+      schedule('messages', 'panel');
+    } catch (e) {
+      hideHere();
+      toast(`Slack did not remove it (${e}); hidden here instead.`, 5000);
+    }
+  } else hideHere();
 }
 
 function toolsHtml(m, inThread) {
@@ -1725,7 +1821,8 @@ function fadeUnread(el, obs) {
  * how many new, and the latest reply in full (the two latest when both are new).
  */
 function threadSummaryHtml(m, replies) {
-  const count = Math.max(m.reply_count || 0, replies.length);
+  // The service's count, unless more replies are loaded than it says (deleted ones not counted).
+  const count = Math.max(m.reply_count || 0, replies.filter((r) => !r.deleted).length);
   if (!count) return '';
   const fresh = replies.filter(replyIsNew);
   const me = fresh.some(forMe);
@@ -1851,7 +1948,10 @@ function onChatToastClick(e) {
 function renderMessages(mode = false) {
   const box = $('#messages');
   if (!S.open) { box.innerHTML = ''; updateChatToast(); return; }
-  box.innerHTML = (S.hasOlder && S.messages.length ? '<div class="loading-older">Scroll up for older messages</div>' : '') + messagesHtml(S.messages, false, S.newSince) + outboxHtml();
+  const live = keepPlaying(box);
+  box.innerHTML = (S.opening && !S.messages.length ? '<div class="loading-older">Loading messages...</div>' : '')
+    + (S.hasOlder && S.messages.length ? '<div class="loading-older">Scroll up for older messages</div>' : '') + messagesHtml(S.messages, false, S.newSince) + outboxHtml();
+  restorePlaying(box, live);
   if (mode === 'open') {
     const divider = box.querySelector('.new-divider');
     if (divider && divider.offsetTop > box.clientHeight / 2) {
@@ -2471,9 +2571,12 @@ function renderPanel(rebuild = false) {
     const [root, ...replies] = p.messages;
     const body = $('#thread-body');
     const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
+    const live = keepPlaying(body);
+    const shown = replies.filter((r) => !r.deleted).length;
     body.innerHTML = (root ? messagesHtml([root], true) : '')
-      + (replies.length ? `<div class="thread-sep">${replies.length} ${replies.length === 1 ? 'reply' : 'replies'}</div>` : '')
+      + (shown ? `<div class="thread-sep">${shown} ${shown === 1 ? 'reply' : 'replies'}</div>` : '')
       + messagesHtml(replies, true, p.since);
+    restorePlaying(body, live);
     if (atBottom || rebuild) body.scrollTop = body.scrollHeight;
     watchPdfThumbs(body);
     watchUnread(body);
@@ -2504,12 +2607,14 @@ function renderPanel(rebuild = false) {
     const view = `members:${p.a}:${p.c}`;
     if (rebuild || el.dataset.view !== view) {
       el.dataset.view = view;
-      el.innerHTML = `<div class="panel-head"><span>Members <span class="muted" id="member-total"></span></span>
+      el.innerHTML = `<div class="panel-head">${p.back ? `<button class="icon-btn" data-act="panel-back" title="Back">${icon('back')}</button>` : ''}<span>Members <span class="muted" id="member-total"></span></span>
           <button class="icon-btn" data-act="close-panel" title="Close (Esc)">${icon('close')}</button></div>
         <div class="member-filter"><input type="text" id="member-filter" placeholder="Filter by name" value="${esc(p.filter)}"></div>
         <div class="panel-body" id="member-list"></div>`;
     }
     drawMembers(p);
+  } else if (p.type === 'media') {
+    renderShared(el, p);
   } else {
     el.dataset.view = 'gallery';
     const c = S.open && S.channels.get(key(S.open.a, S.open.c));
@@ -2522,25 +2627,21 @@ function renderPanel(rebuild = false) {
     const bookmarks = (d?.bookmarks || []).map((b) => `<div class="bm-link">${icon('link')}<a href="${esc(b.url)}" data-url="${esc(b.url)}" title="${esc(b.url)}">${esc(b.title)}</a></div>`).join('');
     const pins = d?.pins || [];
     const canvases = (d?.canvases || []).map((cv) => `<button class="canvas-link" data-canvas="${esc(cv.id)}">${icon('page')}<span>${esc(cv.title)}</span></button>`).join('');
-    const images = detailImages(p);
-    const links = new Set();
-    for (const m of S.messages) {
-      for (const l of m.links || []) links.add(l.url);
-      for (const u of extractUrls(m.text)) links.add(u);
-    }
+    const mem = p.members;
+    const me = account(p.a)?.self_user_id;
+    const members = !mem ? '' : `<div class="section gallery-head"><span>Members${mem.total != null ? ` · ${mem.total}` : ''}</span>
+        <button class="link-btn" data-act="all-members" title="Every member, with a filter">${icon('people')}All members</button></div>
+      <div class="member-peek">${mem.list.slice(0, DETAIL_MEMBERS).map((m) => `<button class="member" data-u="${esc(m.id)}">
+          ${avatarHtml(m, m.display_name || m.name, m.presence, 'md mem')}<span class="nm">${esc(m.display_name || m.name)}${m.id === me ? ' <span class="muted">(you)</span>' : ''}</span></button>`).join('')}
+        ${mem.error ? `<p class="muted pad">${esc(mem.error)}</p>` : !mem.list.length ? '<p class="muted pad">Loading...</p>' : ''}</div>`;
     el.innerHTML = `<div class="panel-head"><span>Details</span><button class="icon-btn" data-act="close-panel" title="Close">${icon('close')}</button></div>
       <div class="panel-body details">
         ${about ? `<div class="section">About</div><div class="about">${about}</div>` : ''}
+        ${members}
         ${canvases ? `<div class="section">Canvases</div><div class="canvas-list">${canvases}</div>` : ''}
         ${bookmarks ? `<div class="section">Bookmarks</div><div class="link-list">${bookmarks}</div>` : ''}
         ${pins.length ? `<div class="section">Pinned · ${pins.length}</div><div class="pins">${pins.map((m) => `<div class="hit" data-a="${esc(m.account_id)}" data-c="${esc(m.channel_id)}" data-id="${esc(m.id)}" title="Go to the message">${messagesHtml([m], true)}</div>`).join('')}</div>` : ''}
         ${p.loading ? '<div class="section muted">Loading details...</div>' : ''}${p.error ? `<div class="section muted">${esc(p.error)}</div>` : ''}
-        <div class="section gallery-head"><span>Images${images.length ? ` · ${images.length}` : ''}</span>
-          ${images.length ? `<button class="link-btn" data-act="open-gallery" title="All the images, larger, by month">${icon('grid')}Open gallery</button>` : ''}</div>
-        ${images.length ? `<div class="gallery">${images.slice(0, DETAIL_IMAGES).map((it, i) => `<img src="${esc(it.src)}" data-gi="${i}" alt="${esc(it.name)}" title="${esc([it.author, itemDate(it.ts)].filter(Boolean).join(' · '))}" loading="lazy">`).join('')}${images.length > DETAIL_IMAGES ? `<button class="gallery-more" data-act="open-gallery" title="Open gallery">+${images.length - DETAIL_IMAGES}</button>` : ''}</div>`
-          : `<div class="section muted">${p.images ? 'None in this conversation yet.' : 'None in the loaded messages.'}</div>`}
-        <div class="section">Links</div>
-        <div class="link-list">${[...links].reverse().map((u) => `<div><a href="${esc(u)}" data-url="${esc(u)}">${esc(u)}</a></div>`).join('') || '<span class="muted">None in the loaded messages.</span>'}</div>
       </div>`;
   }
 }
@@ -2625,8 +2726,73 @@ async function openCanvas(a, id, list = []) {
   }
 }
 
-/** Images shown in Details before "Open gallery". */
+/** Images shown in the Files panel before "Open gallery"; members shown in Details. */
 const DETAIL_IMAGES = 11;
+const DETAIL_MEMBERS = 8;
+/** Links and files shown in the panel before "All links" / "All files" open their full list. */
+const SHARED_ROWS = 5;
+
+/** The Files panel: what a conversation shared, from the whole archive. */
+async function openShared() {
+  if (!S.open) return;
+  const { a, c } = S.open;
+  // The loaded messages at once; the archive replaces them when it answers.
+  const p = { type: 'media', a, c, images: null, hits: [], list: null };
+  fillShared(p, S.messages.filter((m) => !m.deleted).slice().reverse());
+  p.loading = true;
+  S.panel = p;
+  schedule('panel', 'header');
+  try { fillShared(p, await invoke('channel_shared', { account_id: a, channel_id: c })); } catch (e) { p.error = String(e); }
+  p.loading = false;
+  if (S.panel === p) schedule('panel');
+}
+
+/** Images, links (one row per address, newest first) and other files of `msgs` (newest first). */
+function fillShared(p, msgs) {
+  p.hits = msgs;
+  p.images = galleryItems(msgs);
+  const seen = new Set();
+  p.links = [];
+  p.files = [];
+  for (const m of msgs) {
+    for (const l of m.links || []) if (!seen.has(l.url)) { seen.add(l.url); p.links.push({ url: l.url, title: l.title, m }); }
+    for (const u of extractUrls(m.text)) if (!seen.has(u)) { seen.add(u); p.links.push({ url: u, title: '', m }); }
+    for (const f of m.attachments || []) if (!(f.mime || '').startsWith('image/')) p.files.push({ f, m });
+  }
+}
+
+function renderShared(el, p) {
+  el.dataset.view = 'media';
+  const images = p.images || [];
+  const when = (m) => esc([m.author_name, itemDate(m.ts)].filter(Boolean).join(' · '));
+  const goto = (m) => `<button class="icon-btn goto" data-act="goto-msg" data-a="${esc(m.account_id)}" data-c="${esc(m.channel_id)}" data-id="${esc(m.id)}" title="Show in the conversation">${icon('chats')}</button>`;
+  // "All links" / "All files": the whole list in the panel, with Back.
+  const rows = (k, list) => (p.list === k ? list : list.slice(0, SHARED_ROWS));
+  const allBtn = (k, label, list) => (list.length > SHARED_ROWS ? `<button class="link-btn" data-act="shared-all" data-k="${k}" title="${label}, newest first">${icon(k === 'links' ? 'link' : 'page')}${label}</button>` : '');
+  const links = rows('links', p.links).map(({ url, title, m }) => `<div class="shared-row">${icon('link')}<span class="shared-main"><a href="${esc(url)}" data-url="${esc(url)}" title="${esc(url)}">${esc(title || url.replace(/^https?:\/\//, ''))}</a><span class="muted">${when(m)}</span></span>${goto(m)}</div>`).join('');
+  const files = rows('files', p.files).map(({ f, m }) => `<div class="shared-row"><span class="file-kind">${esc(fileKind(f.name))}</span>
+      <span class="shared-main"><button class="file-row" data-file="${esc(filePath(f, m.account_id))}" data-mime="${esc(f.mime || '')}" data-name="${esc(f.name)}" data-href="${esc(f.url)}" title="Open ${esc(f.name)}">${esc(f.name)}</button>
+      <span class="muted">${[esc(fmtSize(f.size)), when(m)].filter(Boolean).join(' · ')}</span></span>${goto(m)}</div>`).join('');
+  const none = (what) => `<div class="section muted">${p.loading ? 'Loading...' : `No ${what} in this conversation yet.`}</div>`;
+  if (p.list) {
+    const k = p.list;
+    el.innerHTML = `<div class="panel-head"><button class="icon-btn" data-act="shared-back" title="Back">${icon('back')}</button><span>${k === 'links' ? 'Links' : 'Files'} · ${p[k].length}</span>
+        <button class="icon-btn" data-act="close-panel" title="Close">${icon('close')}</button></div>
+      <div class="panel-body details"><div class="shared-list">${k === 'links' ? links : files}</div></div>`;
+    return;
+  }
+  el.innerHTML = `<div class="panel-head"><span>Images, links and files</span><button class="icon-btn" data-act="close-panel" title="Close">${icon('close')}</button></div>
+    <div class="panel-body details">
+      ${p.error ? `<div class="section muted">${esc(p.error)}</div>` : ''}
+      <div class="section gallery-head"><span>Images${images.length ? ` · ${images.length}` : ''}</span>
+        ${images.length ? `<button class="link-btn" data-act="open-gallery" title="All the images, larger, by month">${icon('grid')}Open gallery</button>` : ''}</div>
+      ${images.length ? `<div class="gallery">${images.slice(0, DETAIL_IMAGES).map((it, i) => `<img src="${esc(it.src)}" data-gi="${i}" alt="${esc(it.name)}" title="${esc([it.author, itemDate(it.ts)].filter(Boolean).join(' · '))}" loading="lazy">`).join('')}${images.length > DETAIL_IMAGES ? `<button class="gallery-more" data-act="open-gallery" title="Open gallery">+${images.length - DETAIL_IMAGES}</button>` : ''}</div>` : none('images')}
+      <div class="section gallery-head"><span>Links${p.links.length ? ` · ${p.links.length}` : ''}</span>${allBtn('links', 'All links', p.links)}</div>
+      ${links ? `<div class="shared-list">${links}</div>` : none('links')}
+      <div class="section gallery-head"><span>Files${p.files.length ? ` · ${p.files.length}` : ''}</span>${allBtn('files', 'All files', p.files)}</div>
+      ${files ? `<div class="shared-list">${files}</div>` : none('files')}
+    </div>`;
+}
 
 /** The Details images: every archived one once loaded, until then those of the loaded messages. */
 function detailImages(p) {
@@ -2657,13 +2823,18 @@ function openImageGallery(p) {
 async function openDetails() {
   if (!S.open) return;
   const { a, c } = S.open;
-  const p = { type: 'gallery', a, c, details: null, loading: true, error: null, images: null };
+  const p = { type: 'gallery', a, c, details: null, loading: true, error: null, members: null };
   S.panel = p;
   schedule('panel', 'header');
-  // Every image in the archive, not only the loaded messages.
-  invoke('channel_images', { account_id: a, channel_id: c })
-    .then((list) => { p.images = galleryItems(list); if (S.panel === p) schedule('panel'); })
-    .catch((e) => console.warn('images', e));
+  // The first members (the rest in the Members panel); a direct message has its person instead.
+  const ch = S.channels.get(key(a, c));
+  if (ch && ch.kind !== 'dm') {
+    p.members = { list: [], total: null, error: null };
+    invoke('channel_members', { account_id: a, channel_id: c, cursor: null })
+      .then((r) => { p.members.list = r.members; p.members.total = r.total ?? (r.next ? null : r.members.length); p.members.first = r; })
+      .catch((e) => { p.members.error = String(e); })
+      .finally(() => { if (S.panel === p) schedule('panel'); });
+  }
   try {
     p.details = await invoke('channel_details', { account_id: a, channel_id: c });
     // Pins act like search results: a click goes to the message (see `jumpTo`).
@@ -2721,7 +2892,8 @@ function personHtml(p) {
   const tags = [p.is_self && 'You', p.is_bot && 'Bot', p.inactive && 'Deactivated'].filter(Boolean)
     .map((t) => `<span class="tag">${t}</span>`).join('');
   const facts = profileFactsHtml(p);
-  return `<div class="side-head">${avatarHtml({ avatar_url: p.avatar_url }, name, p.presence, 'lg')}
+  const big = p.avatar_full || p.avatar_url;
+  return `<div class="side-head">${big ? `<button class="av-view" data-act="avatar-view" data-src="${esc(big)}" title="Show the picture">` : ''}${avatarHtml({ avatar_url: p.avatar_url }, name, p.presence, 'lg')}${big ? '</button>' : ''}
       <div class="who"><b>${esc(name)}</b>${tags}
         <div class="muted">@${esc(p.name)}</div>
         ${p.presence !== 'unknown' ? `<div class="muted">${presenceLabel(p.presence)}</div>` : ''}</div></div>
@@ -2729,6 +2901,17 @@ function personHtml(p) {
       <button class="btn" data-act="person-dm" data-c="${esc(dm?.id || '')}">${icon('reply')}Message</button>
       <button class="btn" data-act="person-mention">@ Mention</button></div>`}
     ${facts || '<p class="muted">The service shares nothing more about this person.</p>'}`;
+}
+
+/** Opens the direct conversation with someone; the service makes one when there is none yet. */
+function startDm(a, u) {
+  const known = [...S.channels.values()].find((c) => c.account_id === a && c.kind === 'dm' && c.peers[0]?.id === u);
+  if (known) { openChannel(a, known.id); return; }
+  invoke('open_dm', { account_id: a, user_id: u }).then(async (c) => {
+    // The new conversation reaches the sidebar as an event: wait for it (at most 3 s).
+    for (let i = 0; i < 30 && !S.channels.has(key(a, c)); i++) await new Promise((r) => setTimeout(r, 100));
+    openChannel(a, c);
+  }).catch((x) => toast(String(x)));
 }
 
 /** Inserts @handle in the composer of the open conversation (same workspace only). */
@@ -2744,8 +2927,8 @@ function mentionPerson(p) {
   input.dispatchEvent(new Event('input'));
 }
 
-async function openMembers(a, c) {
-  const p = { type: 'members', a, c, list: [], next: null, total: null, loading: false, error: null, filter: '' };
+async function openMembers(a, c, back = null) {
+  const p = { type: 'members', a, c, back, list: [], next: null, total: null, loading: false, error: null, filter: '' };
   S.panel = p;
   schedule('panel', 'header');
   await loadMembers(p);
@@ -2855,6 +3038,7 @@ function applySuggestion(i) {
   if (!s) return;
   const v = input.value;
   input.value = v.slice(0, v.lastIndexOf(' ') + 1) + s.insert;
+  $('#search-go').hidden = !input.value.trim();
   // Leave the caret inside the quotes of an empty phrase.
   const caret = s.insert === '""' ? input.value.length - 1 : input.value.length;
   input.setSelectionRange(caret, caret);
@@ -2889,86 +3073,227 @@ function setSearchDates(range) {
   const words = withoutDates(p.q);
   const q = `${words} ${dateTokens(range)}`.trim();
   if (!q) { p.range = range; renderPanel(true); return; }
-  runSearch(q, p.scope, range);
+  runSearch(q, p.scope, range, p.online && { kinds: p.online.kinds });
 }
 
-async function runSearch(q, scope = railAccount(), range = null) {
+/**
+ * Where a search looks: everything, one workspace, or one conversation. `a`/`c` empty = wider.
+ * By default the open conversation; without one, the workspace in the rail; otherwise all.
+ */
+function defaultScope() {
+  if (S.open) return { a: S.open.a, c: S.open.c };
+  if (railAccount()) return { a: S.rail, c: null };
+  return { a: null, c: null };
+}
+
+async function runSearch(q, scope = defaultScope(), range = null, online = null) {
   q = q.trim();
   if (!q) return;
   // Dates typed by hand (on:, after:...) count as a custom range.
   range ||= /(^|\s)(on|after|before):\S+/i.test(q) ? { kind: 'typed' } : { kind: 'any' };
-  const p = { type: 'search', q, scope, range, hits: [], loading: true, remote: '' };
+  // Online stays on (with its chosen kinds) when the scope or the dates change.
+  const p = { type: 'search', q, scope, range, hits: [], loading: true, online: online ? { ...online, people: [], channels: [], served: 0, loading: false } : null };
   S.panel = p;
   renderPanel(true);
   try {
-    p.hits = await invoke('search_messages', { query: q, account_id: scope, remote: false });
+    p.hits = await invoke('search_messages', { query: q, account_id: scope.a, channel_id: scope.c, remote: false });
   } catch (e) {
     toast(String(e));
   }
   p.loading = false;
+  if (S.panel !== p) return;
+  renderPanel(true);
+  if (p.online) searchOnline(p);
+}
+
+/** Accounts in scope that can ask their server (not the offline demo). */
+const remoteTargets = (p) => (p.scope.a ? [account(p.scope.a)] : enabledAccounts())
+  .filter((a) => a && a.kind !== 'demo' && S.conn[a.id]?.state === 'online');
+
+const ONLINE_KINDS = [['messages', 'Messages'], ['people', 'People'], ['channels', 'Channels']];
+
+/**
+ * Asks the servers: older messages Agora has not archived, and (with plain words) anyone and
+ * any channel in the workspace directories, so a conversation can start with someone new.
+ */
+async function searchOnline(p) {
+  const o = p.online;
+  o.loading = true;
+  o.served = 0;
+  o.people = [];
+  o.channels = [];
+  o.errors = [];
+  renderPanel(true);
+  const words = searchTerms(p.q).join(' ');
+  const jobs = [];
+  if (o.kinds.messages) {
+    jobs.push(invoke('search_messages', { query: p.q, account_id: p.scope.a, channel_id: p.scope.c, remote: true }).then((more) => {
+      const seen = new Set(p.hits.map((h) => key(h.account_id, h.id)));
+      const added = more.filter((h) => !seen.has(key(h.account_id, h.id)));
+      added.forEach((h) => { h.from_server = true; });
+      p.hits = p.hits.concat(added).sort((x, y) => y.ts - x.ts);
+      o.served = added.length;
+    }).catch((e) => o.errors.push(String(e))));
+  }
+  if (words && (o.kinds.people || o.kinds.channels)) {
+    jobs.push(invoke('find_online', { query: words, account_id: p.scope.a, people: !!o.kinds.people, channels: !!o.kinds.channels }).then((found) => {
+      for (const f of found) {
+        o.people.push(...f.people);
+        o.channels.push(...f.channels.map((c) => ({ ...c, account_id: f.account_id })));
+        if (f.error) o.errors.push(`${account(f.account_id)?.name || 'Workspace'}: ${f.error}`);
+      }
+    }).catch((e) => o.errors.push(String(e))));
+  }
+  await Promise.all(jobs);
+  o.loading = false;
+  o.done = true;
   if (S.panel === p) renderPanel(true);
 }
 
-/** Accounts in scope that can search on their server (not the offline demo). */
-const remoteTargets = (p) => (p.scope ? [account(p.scope)] : enabledAccounts())
-  .filter((a) => a && a.kind !== 'demo' && S.conn[a.id]?.state === 'online');
-
-async function searchRemote(p) {
-  p.remote = 'loading';
-  renderPanel(true);
-  try {
-    const more = await invoke('search_messages', { query: p.q, account_id: p.scope, remote: true });
-    const seen = new Set(p.hits.map((h) => key(h.account_id, h.id)));
-    const added = more.filter((h) => !seen.has(key(h.account_id, h.id)));
-    p.hits = p.hits.concat(added).sort((x, y) => y.ts - x.ts);
-    p.remote = `done:${added.length}`;
-  } catch (e) {
-    p.remote = '';
-    toast(String(e), 5000);
+/** Clicks of the online part of the search panel; true when handled. */
+function onSearchPanelClick(e, p) {
+  if (e.target.closest('[data-act="search-online"]')) {
+    p.online = { kinds: { ...(S.searchKinds || { messages: true, people: true, channels: true }) }, people: [], channels: [] };
+    searchOnline(p);
+    return true;
   }
-  if (S.panel === p) renderPanel(true);
+  const chip = e.target.closest('[data-online-kind]');
+  if (chip) {
+    const kinds = { ...(p.online?.kinds || S.searchKinds || { messages: true, people: true, channels: true }) };
+    kinds[chip.dataset.onlineKind] = !kinds[chip.dataset.onlineKind];
+    if (!Object.values(kinds).some(Boolean)) return true; // at least one
+    S.searchKinds = kinds;
+    // Before the online search the chips only choose what it will look for.
+    if (!p.online) { schedule('panel'); return true; }
+    p.online = { ...p.online, kinds };
+    searchOnline(p);
+    return true;
+  }
+  const person = e.target.closest('[data-act="dir-person"]');
+  if (person) { startDm(person.dataset.a, person.dataset.u); return true; }
+  const row = e.target.closest('.dir-chan');
+  const act = e.target.closest('[data-act^="dir-"]')?.dataset.act;
+  if (row && act) {
+    const { a, c } = row.dataset;
+    if (act === 'dir-open') { openChannel(a, c); return true; }
+    if (act === 'dir-join') {
+      invoke('join_channel', { account_id: a, channel_id: c }).then(async (id) => {
+        for (let i = 0; i < 30 && !S.channels.has(key(a, id)); i++) await new Promise((r) => setTimeout(r, 100));
+        const found = p.online?.channels.find((x) => x.account_id === a && x.id === c);
+        if (found) found.joined = true;
+        openChannel(a, id);
+      }).catch((x) => toast(String(x), 5000));
+      return true;
+    }
+    if (act === 'dir-preview') {
+      const k = `${a} ${c}`;
+      if (p.online.preview?.k === k) { p.online.preview = null; renderPanel(true); return true; }
+      const pv = { k, loading: true, msgs: [] };
+      p.online.preview = pv;
+      renderPanel(true);
+      invoke('preview_channel', { account_id: a, channel_id: c })
+        .then((msgs) => { pv.msgs = msgs.slice(-15); })
+        .catch((x) => { pv.error = `No preview: ${x}`; })
+        .finally(() => { pv.loading = false; if (S.panel === p) renderPanel(true); });
+      return true;
+    }
+  }
+  // Inside a preview: links still open, nothing else jumps anywhere.
+  if (e.target.closest('.dir-preview') && !e.target.closest('a[data-url], img[data-full]')) return true;
+  return false;
+}
+
+function scopePillHtml(p) {
+  const s = p.scope;
+  const open = S.open && S.channels.get(key(S.open.a, S.open.c));
+  // The workspace and conversation offered: those of the search, else the open ones.
+  const wsId = s.a || S.open?.a || railAccount()?.id || null;
+  const chat = s.c ? S.channels.get(key(s.a, s.c)) : open;
+  const opts = [{ k: 'all', label: 'All', on: !s.a }];
+  if (wsId && account(wsId)) opts.push({ k: 'ws', label: account(wsId).name, on: !!s.a && !s.c, a: wsId });
+  if (chat) opts.push({ k: 'chat', label: `${isDirect(chat) ? '' : '#'}${chat.display_name}`, on: !!s.c, a: chat.account_id, c: chat.id });
+  return `<div class="date-filter search-scope">${opts.map((o) => `<button class="${o.on ? 'on' : ''}" data-scope-a="${esc(o.a || '')}" data-scope-c="${esc(o.c || '')}" title="${o.k === 'all' ? 'Every workspace' : `${esc(o.label)} · ${o.k === 'ws' ? 'this workspace' : 'this conversation only'}`}">${esc(o.label)}</button>`).join('')}</div>`;
+}
+
+function personHitHtml(u) {
+  const acc = account(u.account_id);
+  const name = u.display_name || u.name;
+  return `<button class="dir-row" data-act="dir-person" data-a="${esc(u.account_id)}" data-u="${esc(u.id)}" title="Message ${esc(name)}">
+    ${serviceMark(acc)}${avatarHtml(u, name, undefined, 'sm')}<span class="dir-main"><b>${esc(name)}</b><span class="muted">@${esc(u.name)}${u.is_bot ? ' · bot' : ''}</span></span>
+    <span class="dir-go">Message</span></button>`;
+}
+
+function channelHitHtml(c, p) {
+  const acc = account(c.account_id);
+  const about = c.purpose || c.topic;
+  const k = `${c.account_id} ${c.id}`;
+  const pv = p.online.preview?.k === k ? p.online.preview : null;
+  const preview = !pv ? '' : pv.loading ? '<div class="dir-preview muted">Loading the latest messages...</div>'
+    : pv.error ? `<div class="dir-preview muted">${esc(pv.error)}</div>`
+    : `<div class="dir-preview">${pv.msgs.length ? messagesHtml(pv.msgs, true) : '<div class="muted">No messages yet.</div>'}</div>`;
+  return `<div class="dir-chan" data-a="${esc(c.account_id)}" data-c="${esc(c.id)}">
+    <div class="dir-row static">${serviceMark(acc)}<span class="glyph">${c.private ? icon('lock') : '#'}</span>
+      <span class="dir-main"><b>${esc(c.name)}</b><span class="muted">${[c.members != null ? `${c.members} members` : '', c.group].filter(Boolean).map(esc).join(' · ')}</span></span>
+      ${c.joined ? '<button class="btn" data-act="dir-open">Open</button>'
+        : `<button class="btn" data-act="dir-preview">${pv ? 'Hide' : 'Preview'}</button><button class="btn primary" data-act="dir-join">Join</button>`}</div>
+    ${about ? `<div class="dir-about">${esc(about)}</div>` : ''}${preview}</div>`;
 }
 
 function renderSearch(el) {
   const p = S.panel;
   el.dataset.view = 'search';
+  S.lastSearch = p;
   const terms = searchTerms(p.q);
-  let body = '';
-  if (p.loading) body = '<div class="search-empty">Searching...</div>';
-  else if (!p.hits.length) body = '<div class="search-empty">No matches in the archive.</div>';
+  let hits = '';
   let day = '';
   for (const m of p.loading ? [] : p.hits) {
     const d = new Date(m.ts).toDateString();
-    if (d !== day) { body += `<div class="day">${fmtDay(m.ts)}</div>`; day = d; }
+    if (d !== day) { hits += `<div class="day">${fmtDay(m.ts)}</div>`; day = d; }
     const ch = S.channels.get(key(m.account_id, m.channel_id));
     const acc = account(m.account_id);
-    body += `<div class="hit" data-a="${esc(m.account_id)}" data-c="${esc(m.channel_id)}" data-id="${esc(m.id)}">
-      <div class="hit-where">${ch ? glyph(ch) : ''}<span class="ch">${esc(ch?.display_name || 'Unknown conversation')}</span>
-        ${ch?.group ? `<span class="muted">${esc(ch.group)}</span>` : ''}${m.thread_root ? '<span class="muted">in a thread</span>' : ''}
-        <span class="svc" style="--c:${esc(acc?.color || '')}" title="${esc(acc?.name || '')}"></span><span class="jump">Jump</span></div>
+    hits += `<div class="hit" data-a="${esc(m.account_id)}" data-c="${esc(m.channel_id)}" data-id="${esc(m.id)}">
+      <div class="hit-where">${serviceMark(acc)}${ch ? glyph(ch) : ''}<span class="ch">${esc(ch?.display_name || 'Conversation you are not in')}</span>
+        ${ch?.group ? `<span class="muted">${esc(ch.group)}</span>` : ''}${m.thread_root ? '<span class="muted">in a thread</span>' : ''}${m.from_server ? '<span class="muted">from the server</span>' : ''}
+        <span class="jump">Jump</span></div>
       ${highlight(messageHtml(m, false, true), terms)}</div>`;
   }
+  const o = p.online;
+  const where = p.scope.c ? 'this conversation' : p.scope.a ? 'this workspace' : 'all workspaces';
+  const kinds = o?.kinds || S.searchKinds || { messages: true, people: true, channels: true };
+  const people = o?.done && kinds.people ? o.people : [];
+  const chans = o?.done && kinds.channels ? o.channels : [];
+  const msgs = kinds.messages ? p.hits : [];
+  const sections = [people.length, chans.length, msgs.length].filter(Boolean).length > 1;
+  let body = '';
+  if (p.loading) body = '<div class="search-empty">Searching...</div>';
+  else {
+    if (people.length) body += (sections ? '<div class="section">People</div>' : '') + people.map(personHitHtml).join('');
+    if (chans.length) body += (sections ? '<div class="section">Channels</div>' : '') + chans.map((c) => channelHitHtml(c, p)).join('');
+    if (msgs.length) body += (sections ? '<div class="section">Messages</div>' : '') + hits;
+    if (!body) body = `<div class="search-empty">Nothing found in ${where}${o?.done ? '' : ' in the archive'}.</div>`;
+    if (o?.done && o.errors?.length) body += `<div class="search-empty small">${o.errors.map(esc).join(' · ')}</div>`;
+  }
   const targets = remoteTargets(p);
-  const n = p.remote.startsWith('done:') ? Number(p.remote.slice(5)) : 0;
-  const remote = p.remote === 'loading' ? '<span class="muted">Asking the server...</span>'
-    : p.remote ? `<span class="muted">${n ? `${n} more from the server` : 'Nothing more on the server'}</span>`
-    : targets.length && !p.loading ? `<button class="btn" data-act="search-remote">Search on ${targets.length === 1 ? esc(targets[0].name) : 'the servers'}</button>
-      <div class="muted">For older messages Agora has not archived.</div>` : '';
-  const scopeAcc = p.scope ? account(p.scope) : null;
-  const scopes = [`<button class="${p.scope ? '' : 'on'}" data-scope="">All accounts</button>`]
-    .concat((scopeAcc ? [scopeAcc] : railAccount() ? [account(S.rail)] : []).filter(Boolean)
-      .map((a) => `<button class="${p.scope === a.id ? 'on' : ''}" data-scope="${esc(a.id)}">${esc(a.name)}</button>`));
+  const chips = ONLINE_KINDS.map(([k, l]) => `<button class="chip ${kinds[k] ? 'on' : ''}" data-online-kind="${k}" title="${kinds[k] ? 'Leave out' : 'Include'} ${l.toLowerCase()}">${l}</button>`).join('');
+  const online = !targets.length ? '<div class="online-row muted">No workspace in scope is connected: only the archive is searched.</div>'
+    : !o ? `<div class="online-row center"><button class="btn primary" data-act="search-online">${icon('search')}Search online</button></div>` : '';
+  const rowIc = (name, label) => `<span class="row-ic" role="img" aria-label="${label}" title="${label}">${icon(name)}</span>`;
+  const what = targets.length ? `<div class="search-row">${rowIc('list', 'What')}<div class="chips">${chips}</div></div>` : '';
   const r = p.range || { kind: 'any' };
   const kind = r.kind === 'typed' ? '' : r.kind;
-  const dates = `<div class="date-filter">${DATE_PRESETS.map(([k, l]) => `<button class="${kind === k ? 'on' : ''}" data-range="${k}">${l}</button>`).join('')}</div>
+  const dates = `<div class="search-row">${rowIc('clock', 'When')}<div class="date-filter">${DATE_PRESETS.map(([k, l]) => `<button class="${kind === k ? 'on' : ''}" data-range="${k}">${l}</button>`).join('')}</div></div>
     ${r.kind === 'custom' ? `<div class="date-range"><label>From <input type="date" data-edge="from" value="${esc(r.from || '')}" max="${isoDay(new Date())}"></label>
       <label>To <input type="date" data-edge="to" value="${esc(r.to || '')}" max="${isoDay(new Date())}"></label></div>` : ''}`;
   const shown = r.kind === 'typed' ? p.q : withoutDates(p.q);
-  el.innerHTML = `<div class="panel-head"><span>Search</span><button class="icon-btn" data-act="close-panel" title="Close">${icon('close')}</button></div>
-    <div class="search-meta"><div class="q">${icon('search')}<span>${esc(shown || 'Any message')}</span></div>
-      <div class="scope">${scopes.join('')}<span class="muted">${p.loading ? '' : `${p.hits.length}${p.hits.length >= 50 ? '+' : ''} ${p.hits.length === 1 ? 'result' : 'results'}`}</span></div>
-      ${dates}</div>
-    <div class="panel-body" id="search-body">${body}<div class="search-foot">${remote}</div></div>`;
+  // The one summary of what was found.
+  const n = (k, one, many) => `${k}${k >= 100 ? '+' : ''} ${k === 1 ? one : many}`;
+  const count = p.loading ? '' : o?.loading ? 'Asking the server...'
+    : [kinds.messages || !o ? n(msgs.length, 'message', 'messages') : '', people.length ? n(people.length, 'person', 'people') : '', chans.length ? n(chans.length, 'channel', 'channels') : ''].filter(Boolean).join(' · ');
+  el.innerHTML = `<div class="panel-head"><span>Search results</span><button class="icon-btn" data-act="close-panel" title="Close">${icon('close')}</button></div>
+    <div class="search-meta">
+      <div class="q">${icon('search')}<span>${esc(shown || 'Any message')}</span><span class="muted count">${count}</span></div>
+      <div class="search-row">${rowIc('grid', 'Where')}${scopePillHtml(p)}</div>${dates}${what}</div>
+    <div class="panel-body" id="search-body">${p.loading ? body : body + online}</div>`;
 }
 
 /** Opens the conversation at a message (a search hit, or `found`: a bookmark): loads history back
@@ -3547,6 +3872,8 @@ function onMessageAreaClick(e, inPanel) {
     invoke('open_url', { url: link.dataset.url }).catch((x) => toast(String(x)));
     return;
   }
+  const vc = e.target.closest('.video-card');
+  if (vc) { if (!vc.classList.contains('playing')) playVideo(vc); return; }
   const card = e.target.closest('.file-card');
   if (card) { openFile(findMessage(e.target.closest('.msg')?.dataset.id, inPanel)?.account_id || (inPanel ? S.panel?.a : S.open?.a), card); return; }
   const img = e.target.closest('img[data-full]');
@@ -3572,6 +3899,7 @@ function onMessageAreaClick(e, inPanel) {
     case 'bookmark': toggleBookmark(m); break;
     case 'todo': addTodo(m); break;
     case 'toggle-reaction': toggleReaction(m, btn.dataset.emoji); break;
+    case 'remove-preview': removePreview(m, Number(btn.dataset.li)); break;
     case 'quick-react': useEmoji(btn.dataset.emoji); toggleReaction(m, btn.dataset.emoji); break;
     case 'code-more':
       if (S.openCode.has(m.id)) S.openCode.delete(m.id); else S.openCode.add(m.id);
@@ -3751,9 +4079,29 @@ function bindUi() {
   }, true);
 
   const search = $('#search');
-  search.addEventListener('focus', drawSuggestions);
+  search.addEventListener('focus', () => {
+    const s = S.panel?.type === 'search' ? S.panel.scope : defaultScope();
+    const ch = s.c && S.channels.get(key(s.a, s.c));
+    search.placeholder = ch ? `Search in ${isDirect(ch) ? '' : '#'}${ch.display_name}` : s.a ? `Search ${account(s.a)?.name || 'this workspace'}` : 'Search messages';
+    drawSuggestions();
+  });
+  search.addEventListener('blur', () => { search.placeholder = 'Search messages'; });
   search.addEventListener('blur', () => setTimeout(() => { $('#search-pop').hidden = true; }, 150));
-  search.addEventListener('input', () => { searchUi.sel = -1; drawSuggestions(); });
+  // The Search button: shown once something is typed; reopens the last results (closed when a
+  // message was opened) or runs the search.
+  const go = $('#search-go');
+  const showGo = () => { go.hidden = !search.value.trim(); };
+  const goSearch = () => {
+    $('#search-pop').hidden = true;
+    const last = S.lastSearch;
+    if (last && S.panel !== last && last.q === search.value) { S.panel = last; schedule('panel'); return; }
+    // A new query keeps the open search's scope and online choice; otherwise this conversation.
+    const open = S.panel?.type === 'search' ? S.panel : null;
+    runSearch(search.value, open ? open.scope : defaultScope(), null, open?.online && { kinds: open.online.kinds });
+  };
+  go.addEventListener('mousedown', (e) => e.preventDefault());
+  go.addEventListener('click', goSearch);
+  search.addEventListener('input', () => { searchUi.sel = -1; showGo(); drawSuggestions(); });
   search.addEventListener('keydown', (e) => {
     const n = searchUi.items.length;
     if (e.key === 'ArrowDown' && n) { searchUi.sel = (searchUi.sel + 1) % n; drawSuggestions(); e.preventDefault(); }
@@ -3762,8 +4110,7 @@ function bindUi() {
     else if (e.key === 'Enter') {
       e.preventDefault();
       if (searchUi.sel >= 0) { applySuggestion(searchUi.sel); return; }
-      $('#search-pop').hidden = true;
-      runSearch(search.value);
+      goSearch();
     } else if (e.key === 'Escape') { e.stopPropagation(); search.blur(); }
   });
   $('#search-pop').addEventListener('mousedown', (e) => {
@@ -3789,9 +4136,7 @@ function bindUi() {
     if (b.dataset.act === 'star') setStarred(c, !c.starred);
     if (b.dataset.act === 'prefs') showPrefs();
     if (b.dataset.act === 'gallery') { if (S.panel?.type === 'gallery') { S.panel = null; schedule('panel', 'header'); } else openDetails(); }
-    if (b.dataset.act === 'members') {
-      if (S.panel?.type === 'members' && S.panel.c === c.id) { S.panel = null; schedule('panel', 'header'); } else openMembers(c.account_id, c.id);
-    }
+    if (b.dataset.act === 'media') { if (S.panel?.type === 'media') { S.panel = null; schedule('panel', 'header'); } else openShared(); }
     if (b.dataset.act === 'peer') {
       const u = c.peers[0]?.id;
       if (S.panel?.type === 'person' && S.panel.u === u) { S.panel = null; schedule('panel', 'header'); } else if (u) openPerson(c.account_id, u);
@@ -3852,18 +4197,24 @@ function bindUi() {
     const copy = e.target.closest('[data-copy]');
     if (copy) { navigator.clipboard.writeText(copy.dataset.copy).then(() => toast('Copied'), () => toast('Could not copy')); return; }
     const member = e.target.closest('.member[data-u]');
-    if (member && S.panel?.type === 'members') { openPerson(S.panel.a, member.dataset.u, S.panel); return; }
+    if (member && (S.panel?.type === 'members' || S.panel?.type === 'gallery')) { openPerson(S.panel.a, member.dataset.u, S.panel); return; }
+    if (e.target.closest('[data-act="all-members"]') && S.panel?.type === 'gallery') { openMembers(S.panel.a, S.panel.c, S.panel); return; }
+    // Files panel
+    const go = e.target.closest('[data-act="goto-msg"]');
+    if (go && S.panel?.type === 'media') { jumpTo(go.dataset.a, go.dataset.c, go.dataset.id); return; }
+    const fr = e.target.closest('.file-row');
+    if (fr && S.panel?.type === 'media') { openFile(S.panel.a, fr); return; }
+    const all = e.target.closest('[data-act="shared-all"]');
+    if (all && S.panel?.type === 'media') { S.panel.list = all.dataset.k; schedule('panel'); return; }
+    if (e.target.closest('[data-act="shared-back"]') && S.panel?.type === 'media') { S.panel.list = null; schedule('panel'); return; }
     if (e.target.closest('[data-act="members-more"]') && S.panel?.type === 'members') { loadMembers(S.panel); return; }
+    const av = e.target.closest('[data-act="avatar-view"]');
+    if (av) { quickView(av.dataset.src); return; }
     const dm = e.target.closest('[data-act="person-dm"]');
     if (dm && S.panel?.type === 'person') {
       const { a, u } = S.panel;
       if (dm.dataset.c) { openChannel(a, dm.dataset.c); return; }
-      // No conversation yet: the service makes one.
-      invoke('open_dm', { account_id: a, user_id: u }).then(async (c) => {
-        // The new conversation reaches the sidebar as an event: wait for it (at most 3 s).
-        for (let i = 0; i < 30 && !S.channels.has(key(a, c)); i++) await new Promise((r) => setTimeout(r, 100));
-        openChannel(a, c);
-      }).catch((x) => toast(String(x)));
+      startDm(a, u);
       return;
     }
     if (e.target.closest('[data-act="person-mention"]') && S.panel?.profile) { mentionPerson(S.panel.profile); return; }
@@ -3885,8 +4236,13 @@ function bindUi() {
       saveNotifyPanel();
       return;
     }
-    const scope = e.target.closest('[data-scope]');
-    if (scope && S.panel?.type === 'search') { runSearch(S.panel.q, scope.dataset.scope || null, S.panel.range); return; }
+    const scope = e.target.closest('[data-scope-a]');
+    if (scope && S.panel?.type === 'search') {
+      const p = S.panel;
+      runSearch(p.q, { a: scope.dataset.scopeA || null, c: scope.dataset.scopeC || null }, p.range, p.online && { kinds: p.online.kinds });
+      return;
+    }
+    if (S.panel?.type === 'search' && onSearchPanelClick(e, S.panel)) return;
     const preset = e.target.closest('[data-range]');
     if (preset && S.panel?.type === 'search') {
       const kind = preset.dataset.range;
@@ -3895,7 +4251,6 @@ function bindUi() {
       setSearchDates({ kind });
       return;
     }
-    if (e.target.closest('[data-act="search-remote"]') && S.panel?.type === 'search') { searchRemote(S.panel); return; }
     const cv = e.target.closest('[data-canvas]');
     if (cv && S.panel?.type === 'gallery') { openCanvas(S.panel.a, cv.dataset.canvas, S.panel.details?.canvases || []); return; }
     const hit = e.target.closest('.hit');
@@ -3906,8 +4261,8 @@ function bindUi() {
     const link = e.target.closest('a[data-url]');
     if (link && !e.target.closest('.msg')) { e.preventDefault(); invoke('open_url', { url: link.dataset.url }); return; }
     const gi = e.target.closest('img[data-gi]');
-    if (gi && S.panel?.type === 'gallery') { viewImages(detailImages(S.panel), Number(gi.dataset.gi)); return; }
-    if (e.target.closest('[data-act="open-gallery"]') && S.panel?.type === 'gallery') { openImageGallery(S.panel); return; }
+    if (gi && S.panel?.type === 'media') { viewImages(detailImages(S.panel), Number(gi.dataset.gi)); return; }
+    if (e.target.closest('[data-act="open-gallery"]') && S.panel?.type === 'media') { openImageGallery(S.panel); return; }
     const img = e.target.closest('img[data-full]');
     if (img && !e.target.closest('.msg')) { openViewer(img.dataset.full); return; }
     onMessageAreaClick(e, true);

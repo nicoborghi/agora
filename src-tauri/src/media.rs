@@ -25,7 +25,119 @@ pub fn handle(ctx: UriSchemeContext<'_, tauri::Wry>, request: Request<Vec<u8>>, 
     }
     let app = ctx.app_handle().clone();
     let path = request.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
-    tauri::async_runtime::spawn(async move { responder.respond(serve(&app, &path).await) });
+    let range = request.headers().get(header::RANGE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    tauri::async_runtime::spawn(async move {
+        let video = path.trim_start_matches('/').split_once('/').and_then(|(acc, rest)| Some((acc.to_string(), rest.strip_prefix(VIDEO)?.to_string())));
+        responder.respond(match video {
+            Some((acc, rest)) => serve_video(&app, &acc, &format!("/{rest}"), range.as_deref()).await,
+            None => serve(&app, &path).await,
+        })
+    });
+}
+
+/// Videos go through `<account>/~video/<service path>`: downloaded once to a file (never held
+/// whole in memory) and served a piece at a time, as the player asks for them.
+const VIDEO: &str = "~video/";
+/// The most one answer carries; the player asks for the next piece itself.
+const VIDEO_CHUNK: u64 = 2 * 1024 * 1024;
+/// Downloaded videos kept on disk; the least recently watched go first.
+const VIDEO_CACHE: u64 = 1_000_000_000;
+/// One video download at a time, so the player's parallel requests do not download it twice.
+static VIDEO_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn serve_video(app: &AppHandle, account: &str, path: &str, range: Option<&str>) -> Response<Vec<u8>> {
+    let Some(state) = app.try_state::<AppState>() else { return status(StatusCode::SERVICE_UNAVAILABLE, "starting") };
+    let Some(dir) = app.path().app_cache_dir().ok().map(|d| d.join("video")) else {
+        return status(StatusCode::NOT_FOUND, "no cache folder");
+    };
+    let name = path.split(['?', '#']).next().unwrap_or(path).rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("video").to_string();
+    let file = {
+        let _one = VIDEO_LOCK.lock().await;
+        match state.engine.download_file(account, path, &name, &dir).await {
+            Ok((file, fresh)) => {
+                if fresh {
+                    let d = dir.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || prune_folders(&d, VIDEO_CACHE)).await;
+                }
+                file
+            }
+            Err(e) => return status(StatusCode::BAD_GATEWAY, &e),
+        }
+    };
+    let range = range.map(str::to_string);
+    tauri::async_runtime::spawn_blocking(move || read_range(&file, range.as_deref()))
+        .await
+        .unwrap_or_else(|_| status(StatusCode::INTERNAL_SERVER_ERROR, "error"))
+}
+
+/// One piece of a file for `Range: bytes=start-[end]` (206), or the start of it without one.
+fn read_range(file: &Path, range: Option<&str>) -> Response<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(file) else { return status(StatusCode::NOT_FOUND, "not found") };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    // Marks the folder as just used, for pruning.
+    if let Some(folder) = file.parent() {
+        let _ = std::fs::File::open(folder).and_then(|d| d.set_modified(std::time::SystemTime::now()));
+    }
+    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "ogv" | "ogg" => "video/ogg",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        _ => "video/mp4",
+    };
+    let (start, end) = match range.and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split_once('-')) {
+        Some((a, b)) => {
+            let start: u64 = a.trim().parse().unwrap_or(0);
+            let end: u64 = b.trim().parse().unwrap_or(u64::MAX);
+            (start, end.min(start.saturating_add(VIDEO_CHUNK) - 1).min(len.saturating_sub(1)))
+        }
+        None => (0, VIDEO_CHUNK.min(len).saturating_sub(1)),
+    };
+    if len == 0 || start >= len {
+        let mut r = status(StatusCode::RANGE_NOT_SATISFIABLE, "");
+        if let Ok(v) = format!("bytes */{len}").parse() {
+            r.headers_mut().insert(header::CONTENT_RANGE, v);
+        }
+        return r;
+    }
+    let mut buf = vec![0u8; (end - start + 1) as usize];
+    if f.seek(SeekFrom::Start(start)).and_then(|_| f.read_exact(&mut buf)).is_err() {
+        return status(StatusCode::INTERNAL_SERVER_ERROR, "read error");
+    }
+    Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"))
+        .header(header::CONTENT_LENGTH, buf.len().to_string())
+        .body(buf)
+        .unwrap_or_else(|_| status(StatusCode::INTERNAL_SERVER_ERROR, "error"))
+}
+
+/// Removes the least recently used folders until `dir` holds at most `limit` bytes.
+fn prune_folders(dir: &Path, limit: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut folders: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            Some((m.modified().ok()?, folder_size(&e.path()), e.path()))
+        })
+        .collect();
+    folders.sort_by_key(|(t, ..)| *t);
+    let mut size: u64 = folders.iter().map(|(_, n, _)| n).sum();
+    for (_, n, path) in folders {
+        if size <= limit {
+            break;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            size -= n;
+        }
+    }
 }
 
 async fn serve(app: &AppHandle, path: &str) -> Response<Vec<u8>> {

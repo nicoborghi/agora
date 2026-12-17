@@ -118,6 +118,13 @@ pub fn usage(app: &AppHandle, data_dir: &Path) -> Result<Usage, String> {
             c.count += 1;
         }
     }
+    // Videos watched in conversations (see `media::serve_video`): one folder each.
+    if let Some(c) = cache.iter_mut().find(|c| c.kind == "videos") {
+        for f in std::fs::read_dir(video_dir(app)?).into_iter().flatten().flatten() {
+            c.bytes += size(&f.path());
+            c.count += 1;
+        }
+    }
     #[cfg(windows)]
     let webview = webview_dir(app).map(|d| WEBVIEW_CACHES.iter().map(|c| size(&d.join("Default").join(c))).sum());
     #[cfg(not(windows))]
@@ -149,7 +156,14 @@ pub fn clear_cache(app: &AppHandle, kind: Option<&str>) -> Result<(), String> {
         }
     }
     crate::media::recount(&dir);
+    if kind.map_or(true, |k| k == "videos") {
+        let _ = std::fs::remove_dir_all(video_dir(app)?);
+    }
     Ok(())
+}
+
+pub fn video_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_cache_dir().map_err(|e| e.to_string())?.join("video"))
 }
 
 /// Marks the webview's cache for removal at the next start.

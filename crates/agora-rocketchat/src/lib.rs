@@ -614,7 +614,9 @@ impl Service for RocketChatService {
     /// `rooms.media` + `rooms.mediaConfirm` (6.8+), falling back to the older `rooms.upload`.
     async fn upload(&self, channel_id: &str, file_name: &str, bytes: Vec<u8>, thread_root: Option<&str>) -> SResult<()> {
         let form = |bytes: Vec<u8>| {
+            // Without a type the server takes the file for text and names it "….png.txt".
             let part = reqwest::multipart::Part::bytes(bytes).file_name(file_name.to_string());
+            let part = part.mime_str(mime_for(file_name)).expect("a valid MIME type");
             reqwest::multipart::Form::new().part("file", part)
         };
         let media = self.call(self.req(Method::POST, &format!("rooms.media/{channel_id}")).multipart(form(bytes.clone()))).await;
@@ -662,6 +664,48 @@ impl Service for RocketChatService {
         let mut msgs = self.convert(&docs);
         msgs.sort_by(|a, b| b.ts.cmp(&a.ts));
         Ok(msgs)
+    }
+
+    /// The server directory (Directory → Users in the web app).
+    async fn find_people(&self, query: &str, limit: u32) -> SResult<Vec<User>> {
+        let path = format!("directory?type=users&workspace=local&count={}&text={}", limit.min(100), urlencoding(query));
+        let v = self.get(&path).await?;
+        Ok(v["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|u| {
+                let username = s(&u["username"]);
+                convert::user(&self.account_id, &s(&u["_id"]), &username, u["name"].as_str().unwrap_or(&username))
+            })
+            .collect())
+    }
+
+    /// The server directory (Directory → Channels in the web app).
+    async fn find_channels(&self, query: &str, limit: u32) -> SResult<Vec<DirectoryChannel>> {
+        let text = query.trim_start_matches('#');
+        let path = format!("directory?type=channels&count={}&text={}", limit.min(100), urlencoding(text));
+        let v = self.get(&path).await?;
+        Ok(v["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| DirectoryChannel {
+                id: s(&c["_id"]),
+                name: c["fname"].as_str().filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| s(&c["name"])),
+                topic: s(&c["topic"]),
+                purpose: s(&c["description"]),
+                members: c["usersCount"].as_u64(),
+                joined: false,
+                private: c["t"].as_str() == Some("p"),
+                group: String::new(),
+            })
+            .collect())
+    }
+
+    async fn join_channel(&self, channel_id: &str) -> SResult<Channel> {
+        self.post("channels.join", json!({ "roomId": channel_id })).await?;
+        self.fetch_channel(channel_id).await.map(|(c, _)| c)
     }
 
     async fn set_presence(&self, p: Presence) -> SResult<()> {
@@ -902,4 +946,63 @@ pub async fn whoami(server: &str, creds: &Credentials) -> Result<WhoAmI, String>
         .map_err(|e| e.to_string())?;
     let me: Value = check(r).await.map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
     Ok(WhoAmI { user_id: s(&me["_id"]), username: s(&me["username"]) })
+}
+
+/// Percent-encodes a query-string value.
+fn urlencoding(v: &str) -> String {
+    v.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The MIME type of a file from its extension (an unknown one is plain binary data).
+fn mime_for(file_name: &str) -> &'static str {
+    let ext = file_name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "heic" => "image/heic",
+        "pdf" => "application/pdf",
+        "txt" | "log" => "text/plain",
+        "csv" => "text/csv",
+        "md" => "text/markdown",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::mime_for;
+
+    #[test]
+    fn upload_type_comes_from_the_extension() {
+        assert_eq!(mime_for("Screenshot 1.PNG"), "image/png");
+        assert_eq!(mime_for("notes.pdf"), "application/pdf");
+        assert_eq!(mime_for("noextension"), "application/octet-stream");
+        for name in ["a.png", "a.docx", "a.x"] {
+            assert!(reqwest::multipart::Part::bytes(vec![1]).mime_str(mime_for(name)).is_ok());
+        }
+    }
 }

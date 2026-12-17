@@ -87,11 +87,11 @@ pub async fn get_thread(
     state.engine.thread(&account_id, &channel_id, &root_id).await
 }
 
-/// Every archived image of a conversation, newest first (Details, gallery).
+/// Every archived message of a conversation that shared a file or link, newest first (Files panel).
 #[tauri::command(rename_all = "snake_case")]
-pub async fn channel_images(state: State<'_, AppState>, account_id: String, channel_id: String) -> CmdResult<Vec<MessageView>> {
+pub async fn channel_shared(state: State<'_, AppState>, account_id: String, channel_id: String) -> CmdResult<Vec<MessageView>> {
     let engine = state.engine.clone();
-    tauri::async_runtime::spawn_blocking(move || engine.channel_images(&account_id, &channel_id)).await.map_err(err)?
+    tauri::async_runtime::spawn_blocking(move || engine.channel_shared(&account_id, &channel_id)).await.map_err(err)?
 }
 
 /// Desktop: `text` as a QR code (SVG), for the phone to scan (Settings → Advanced).
@@ -255,16 +255,50 @@ pub async fn search_messages(
     state: State<'_, AppState>,
     query: String,
     account_id: Option<String>,
+    channel_id: Option<String>,
     remote: bool,
 ) -> CmdResult<Vec<MessageView>> {
     if remote {
-        state.engine.search_remote(&query, account_id.as_deref(), 50).await
+        state.engine.search_remote(&query, account_id.as_deref(), channel_id.as_deref(), 50).await
     } else {
         let engine = state.engine.clone();
-        tauri::async_runtime::spawn_blocking(move || engine.search(&query, account_id.as_deref(), 50))
+        tauri::async_runtime::spawn_blocking(move || engine.search(&query, account_id.as_deref(), channel_id.as_deref(), 100))
             .await
             .map_err(err)?
     }
+}
+
+/// People and conversations in the workspaces' directories (Search → online).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn find_online(
+    state: State<'_, AppState>,
+    query: String,
+    account_id: Option<String>,
+    people: bool,
+    channels: bool,
+) -> CmdResult<Vec<agora_core::engine::DirectoryView>> {
+    state.engine.find_online(&query, account_id.as_deref(), people, channels).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn join_channel(state: State<'_, AppState>, account_id: String, channel_id: String) -> CmdResult<String> {
+    state.engine.join_channel(&account_id, &channel_id).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn preview_channel(state: State<'_, AppState>, account_id: String, channel_id: String) -> CmdResult<Vec<MessageView>> {
+    state.engine.preview_channel(&account_id, &channel_id).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn remove_link_preview(
+    state: State<'_, AppState>,
+    account_id: String,
+    channel_id: String,
+    message_id: String,
+    preview_id: String,
+) -> CmdResult<()> {
+    state.engine.remove_link_preview(&account_id, &channel_id, &message_id, &preview_id).await
 }
 
 #[derive(Debug, Clone, Serialize)]

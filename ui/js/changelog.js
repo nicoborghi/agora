@@ -3,6 +3,19 @@
 
 export const CHANGES = [
   {
+    version: '0.8.0',
+    items: [
+      ['Better search', 'Search looks in the open conversation first. Switch to the whole workspace or everything, pick a date, and use the Search button in the bar to get back to your results.'],
+      ['Search the server', 'Not found? Search online also checks the server, and finds people and channels you haven\'t talked to yet.'],
+      ['Images, links and files', 'A new button next to Details shows what was shared in a conversation. Each link and file can take you back to its message.'],
+      ['Members', 'Members are now in Details.'],
+      ['Videos', 'Videos play right in the conversation.'],
+      ['Remove a link preview', 'Click the × next to a preview. It goes for everyone on your own Slack messages, and just for you on others.'],
+      ['Profile pictures', 'Click someone\'s picture to see it bigger.'],
+      ['Fixes', 'Missing reactions are back, reply counts are right, a bad connection no longer freezes a conversation, and PNGs sent to Rocket.Chat no longer turn into .txt files.'],
+    ],
+  },
+  {
     version: '0.7.0',
     items: [
       ['Settings, redesigned', 'Settings now looks like the rest of Agora: the sections on the left like your conversations, each section with its own title bar, and long pages that scroll properly.'],

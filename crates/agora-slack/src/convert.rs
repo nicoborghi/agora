@@ -247,6 +247,7 @@ pub fn profile(acc: &str, u: &Value, fields: &Value) -> Profile {
         }
     }
     Profile {
+        avatar_full: ["image_1024", "image_original", "image_512", "image_192"].iter().find_map(|k| non_empty(&p[*k])),
         title: s(&p["title"]),
         email: s(&p["email"]),
         phone: s(&p["phone"]),
@@ -407,6 +408,7 @@ fn attachments(m: &Value, text: &mut String, links: &mut Vec<LinkPreview>, name_
         if let Some(url) = unfurl {
             if let Some(title) = non_empty(&a["title"]).or_else(|| non_empty(&a["service_name"])) {
                 links.push(LinkPreview {
+                    id: a["id"].as_u64().map(|n| n.to_string()).or_else(|| non_empty(&a["id"])).unwrap_or_default(),
                     url,
                     title,
                     description: from_slack(a["text"].as_str().unwrap_or_default(), &|_| None).0,
@@ -469,6 +471,7 @@ pub fn message(acc: &str, channel_id: &str, m: &Value, name_of: &dyn Fn(&str) ->
             let private = s(&f["url_private"]);
             let path = |u: &str| u.strip_prefix("https://files.slack.com").map(|p| media_url(acc, p));
             let image = mime.starts_with("image/");
+            let video = mime.starts_with("video/");
             let download = non_empty(&f["url_private_download"]).unwrap_or_else(|| private.clone());
             Attachment {
                 id: s(&f["id"]),
@@ -479,11 +482,13 @@ pub fn message(acc: &str, channel_id: &str, m: &Value, name_of: &dyn Fn(&str) ->
                 // PDFs come with a picture of their first page; other files with a thumbnail.
                 thumb_url: non_empty(&f["thumb_pdf"])
                     .filter(|_| !image)
+                    .or_else(|| non_empty(&f["thumb_video"]).filter(|_| video))
                     .or_else(|| non_empty(&f["thumb_720"]))
                     .or_else(|| non_empty(&f["thumb_360"]))
                     .and_then(|t| path(&t)),
                 width: f["original_w"].as_u64().map(|w| w as u32),
                 height: f["original_h"].as_u64().map(|h| h as u32),
+                duration_ms: f["duration_ms"].as_u64(),
                 mime,
             }
         })

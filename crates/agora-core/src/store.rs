@@ -305,15 +305,22 @@ fn read_account(r: &Row) -> rusqlite::Result<Account> {
     })
 }
 
-fn upsert_message_in(db: &Connection, m: &Message) -> StoreResult<()> {
-    let extra = serde_json::to_string(&ExtraRef {
+fn extra_json(m: &Message) -> String {
+    serde_json::to_string(&ExtraRef {
         mentions: &m.mentions,
         reactions: &m.reactions,
         attachments: &m.attachments,
         links: &m.links,
         in_channel: m.in_channel,
     })
-    .unwrap_or_else(|_| "{}".into());
+    .unwrap_or_else(|_| "{}".into())
+}
+
+fn upsert_message_in(db: &Connection, m: &Message) -> StoreResult<()> {
+    let extra = extra_json(m);
+    // A reply count from the service is the truth (it also goes down when replies are
+    // deleted); a message without one (a live event, a service that does not count) keeps
+    // the count we have.
     db.prepare_cached(
         "INSERT INTO messages (account_id, channel_id, id, author_id, ts, text, thread_root,
                                reply_count, edited_at, deleted, extra)
@@ -322,7 +329,7 @@ fn upsert_message_in(db: &Connection, m: &Message) -> StoreResult<()> {
              text = excluded.text,
              edited_at = excluded.edited_at,
              deleted = excluded.deleted,
-             reply_count = MAX(reply_count, excluded.reply_count),
+             reply_count = CASE WHEN excluded.reply_count > 0 THEN excluded.reply_count ELSE reply_count END,
              thread_root = COALESCE(excluded.thread_root, thread_root),
              extra = excluded.extra",
     )?
@@ -822,16 +829,30 @@ impl Store {
         let mut sql = format!("SELECT {MSG_COLS}, {AUTHOR_NAME}, u.avatar_url FROM messages m {AUTHOR_JOIN}");
         let mut args: Vec<V> = Vec::new();
         let mut cond = vec!["m.deleted = 0".to_string()];
-        if !q.words.is_empty() || !q.phrases.is_empty() {
-            if fts {
-                sql.push_str(" JOIN messages_fts f ON f.rowid = m.rowid");
-                cond.push("messages_fts MATCH ?".into());
-                args.push(V::Text(fts_query(&q.words, &q.phrases)));
+        // Every word or phrase must be found: in the text (words also as the start of a longer
+        // word), in a file name or link preview, or in the author's name.
+        let words = q.words.iter().map(|w| (w, true)).chain(q.phrases.iter().map(|p| (p, false)));
+        for (t, prefix) in words {
+            let like = format!("%{}%", like_escape(t));
+            let in_text = if fts {
+                args.push(V::Text(if prefix { fts_query(std::slice::from_ref(t), &[]) } else { fts_query(&[], std::slice::from_ref(t)) }));
+                "m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)"
             } else {
-                for t in q.words.iter().chain(&q.phrases) {
-                    cond.push("m.text LIKE ? ESCAPE '\\'".into());
-                    args.push(V::Text(format!("%{}%", like_escape(t))));
-                }
+                args.push(V::Text(like.clone()));
+                "m.text LIKE ? ESCAPE '\\'"
+            };
+            cond.push(format!(
+                "({in_text}
+                  OR EXISTS (SELECT 1 FROM json_each(m.extra, '$.attachments') a
+                             WHERE json_extract(a.value, '$.name') LIKE ?1x ESCAPE '\\')
+                  OR EXISTS (SELECT 1 FROM json_each(m.extra, '$.links') l
+                             WHERE json_extract(l.value, '$.title') LIKE ?1x ESCAPE '\\'
+                                OR json_extract(l.value, '$.url') LIKE ?1x ESCAPE '\\')
+                  OR u.display_name LIKE ?1x ESCAPE '\\' OR u.name LIKE ?1x ESCAPE '\\')"
+            )
+            .replace("?1x", "?"));
+            for _ in 0..5 {
+                args.push(V::Text(like.clone()));
             }
         }
         if let Some(acc) = &q.account {
@@ -1017,6 +1038,59 @@ impl Store {
         Ok(())
     }
 
+    /// Stores messages fetched again from the service: new ones, and known ones whose text,
+    /// reactions, previews, files or reply count changed meanwhile (reactions added while
+    /// Agora was closed, for example). Returns (new, changed).
+    pub fn refresh_messages(&self, msgs: &[Message]) -> StoreResult<(usize, usize)> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let (mut new, mut changed) = (0, 0);
+        {
+            let mut st = tx.prepare_cached(
+                "SELECT text, edited_at, deleted, reply_count, extra FROM messages
+                 WHERE account_id = ?1 AND channel_id = ?2 AND id = ?3",
+            )?;
+            for m in msgs {
+                let old = st
+                    .query_row(params![m.account_id, m.channel_id, m.id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, Option<Millis>>(1)?, r.get::<_, bool>(2)?, r.get::<_, u32>(3)?, r.get::<_, String>(4)?))
+                    })
+                    .optional()?;
+                let differs = match &old {
+                    None => {
+                        new += 1;
+                        true
+                    }
+                    Some((text, edited, deleted, replies, extra)) => {
+                        let d = *text != m.text
+                            || *edited != m.edited_at
+                            || *deleted != m.deleted
+                            || (m.reply_count > 0 && *replies != m.reply_count)
+                            || *extra != extra_json(m);
+                        if d {
+                            changed += 1;
+                        }
+                        d
+                    }
+                };
+                if differs {
+                    upsert_message_in(&tx, m)?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((new, changed))
+    }
+
+    /// Sets a thread's reply count to what the service just listed.
+    pub fn set_reply_count(&self, acc: &str, ch: &str, root: &str, count: u32) -> StoreResult<bool> {
+        let n = self.db().execute(
+            "UPDATE messages SET reply_count = ?4 WHERE account_id = ?1 AND channel_id = ?2 AND id = ?3 AND reply_count != ?4",
+            params![acc, ch, root, count],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Top-level messages older than `before`, oldest first, with author display names.
     pub fn messages(
         &self,
@@ -1077,17 +1151,19 @@ impl Store {
 
     /// The newest `limit` messages of a conversation that carry an image, threads included,
     /// newest first: the gallery in Details.
-    pub fn image_messages(&self, acc: &str, ch: &str, limit: u32) -> StoreResult<Vec<Authored>> {
+    /// Messages that shared something (a file, a link preview or a web address), newest first.
+    pub fn shared_messages(&self, acc: &str, ch: &str, limit: u32) -> StoreResult<Vec<Authored>> {
         let db = self.db();
         let mut st = db.prepare_cached(&format!(
             "SELECT {MSG_COLS}, {AUTHOR_NAME}, u.avatar_url FROM messages m {AUTHOR_JOIN}
-             WHERE m.account_id = ?1 AND m.channel_id = ?2 AND m.deleted = 0 AND m.extra LIKE '%\"mime\":\"image/%'
+             WHERE m.account_id = ?1 AND m.channel_id = ?2 AND m.deleted = 0
+               AND (m.extra NOT LIKE '%\"attachments\":[]%' OR m.extra NOT LIKE '%\"links\":[]%' OR m.text LIKE '%http%')
              ORDER BY m.ts DESC LIMIT ?3"
         ))?;
         let rows = st.query_map(params![acc, ch, limit], |r| read_authored(r))?;
         let mut out = rows.collect::<Result<Vec<_>, _>>()?;
-        // The pattern can match a link preview's text: keep messages with a real image file.
-        out.retain(|a| a.message.attachments.iter().any(|f| f.mime.starts_with("image/")));
+        // The patterns can match quoted text: keep messages that really share something.
+        out.retain(|a| !a.message.attachments.is_empty() || !a.message.links.is_empty() || a.message.text.contains("http"));
         Ok(out)
     }
 
@@ -1256,6 +1332,47 @@ mod tests {
     }
 
     #[test]
+    fn refresh_picks_up_reactions_and_server_reply_counts() {
+        let s = temp_store();
+        let mut root = msg("1", 10, None);
+        root.reply_count = 3;
+        s.upsert_messages(&[root.clone(), msg("2", 20, None)]).unwrap();
+        // Unchanged: nothing to do.
+        assert_eq!(s.refresh_messages(&[root.clone()]).unwrap(), (0, 0));
+        // Reactions added while Agora was closed, and the server's count went down.
+        root.reactions.push(Reaction { emoji: "tada".into(), users: vec!["u2".into()] });
+        root.reply_count = 2;
+        assert_eq!(s.refresh_messages(&[root.clone(), msg("3", 30, None)]).unwrap(), (1, 1));
+        let got = s.get_message("a", "c", "1").unwrap().unwrap();
+        assert_eq!(got.reactions.len(), 1);
+        assert_eq!(got.reply_count, 2);
+        // A message without a count (a live event) keeps the one we have.
+        root.reply_count = 0;
+        s.upsert_message(&root).unwrap();
+        assert_eq!(s.get_message("a", "c", "1").unwrap().unwrap().reply_count, 2);
+        assert!(s.set_reply_count("a", "c", "1", 1).unwrap());
+        assert!(!s.set_reply_count("a", "c", "1", 1).unwrap());
+    }
+
+    #[test]
+    fn search_finds_file_names_and_authors() {
+        let s = temp_store();
+        let mut m = msg("1", 10, None);
+        m.attachments.push(Attachment {
+            id: "f".into(), name: "strain_plot.png".into(), mime: "image/png".into(), size: 1, url: "u".into(),
+            thumb_url: None, width: None, height: None, path: None, duration_ms: None,
+        });
+        s.upsert_messages(&[m, msg("2", 20, None)]).unwrap();
+        let f = SearchFilter { words: vec!["strain".into()], limit: 10, ..Default::default() };
+        assert_eq!(s.search(&f).unwrap().len(), 1);
+        // "image" is only in the file's type, which is not searched.
+        let f = SearchFilter { words: vec!["image".into()], limit: 10, ..Default::default() };
+        assert!(s.search(&f).unwrap().is_empty());
+        let f = SearchFilter { words: vec!["text".into()], channels: Some(vec![("a".into(), "c".into())]), limit: 10, ..Default::default() };
+        assert_eq!(s.search(&f).unwrap().len(), 2);
+    }
+
+    #[test]
     fn trim_removes_oldest_but_keeps_bookmarks() {
         let s = temp_store();
         let big = "x".repeat(4000);
@@ -1287,7 +1404,7 @@ mod tests {
     }
 
     #[test]
-    fn image_messages_newest_first() {
+    fn shared_messages_newest_first() {
         let s = temp_store();
         let file = |mime: &str| Attachment {
             id: "f".into(),
@@ -1299,20 +1416,24 @@ mod tests {
             width: None,
             height: None,
             path: None,
+            duration_ms: None,
         };
         let with = |id: &str, ts: Millis, root: Option<&str>, mime: &str| Message { attachments: vec![file(mime)], ..msg(id, ts, root) };
         let mut quoted = msg("5", 50, None);
-        quoted.text = r#"see "mime":"image/png""#.into();
+        quoted.text = r#"see "attachments":[1]"#.into();
+        let mut link = msg("6", 60, None);
+        link.text = "look https://example.org".into();
         s.upsert_messages(&[
             with("1", 10, None, "image/png"),
             with("2", 20, None, "application/pdf"),
             with("3", 30, Some("1"), "image/jpeg"),
             msg("4", 40, None),
             quoted,
+            link,
         ])
         .unwrap();
-        let ids: Vec<String> = s.image_messages("a", "c", 10).unwrap().into_iter().map(|a| a.message.id).collect();
-        assert_eq!(ids, vec!["3", "1"]);
+        let ids: Vec<String> = s.shared_messages("a", "c", 10).unwrap().into_iter().map(|a| a.message.id).collect();
+        assert_eq!(ids, vec!["6", "3", "2", "1"]);
     }
 
     #[test]

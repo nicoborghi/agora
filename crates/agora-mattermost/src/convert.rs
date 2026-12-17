@@ -9,7 +9,7 @@ pub fn s(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
 
-fn non_empty(v: &Value) -> Option<String> {
+pub fn non_empty(v: &Value) -> Option<String> {
     v.as_str().filter(|x| !x.is_empty()).map(str::to_string)
 }
 
@@ -263,6 +263,7 @@ fn remote_image(url: &str, meta: &Value) -> Attachment {
         width: info["width"].as_u64().filter(|w| *w > 0).map(|w| w as u32),
         height: info["height"].as_u64().filter(|h| *h > 0).map(|h| h as u32),
         path: None,
+        duration_ms: None,
     }
 }
 
@@ -314,6 +315,7 @@ pub fn post(acc: &str, server: &str, p: &Value, keys: &MentionKeys) -> Message {
                 size: f["size"].as_u64().unwrap_or(0),
                 width: f["width"].as_u64().filter(|w| *w > 0).map(|w| w as u32),
                 height: f["height"].as_u64().filter(|h| *h > 0).map(|h| h as u32),
+                duration_ms: None,
                 id,
             }
         })
@@ -345,6 +347,7 @@ pub fn post(acc: &str, server: &str, p: &Value, keys: &MentionKeys) -> Message {
             let og = &e["data"];
             let image = og["images"].get(0).and_then(|i| non_empty(&i["secure_url"]).or_else(|| non_empty(&i["url"])));
             Some(LinkPreview {
+                id: String::new(),
                 title: s(&og["title"]),
                 description: s(&og["description"]),
                 image_url: image.map(|u| if u.starts_with('/') { media_url(acc, &u) } else { u }),

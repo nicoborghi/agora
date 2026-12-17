@@ -29,6 +29,11 @@ const MAX_TRAY_DOTS: usize = 4;
 /// Messages with images the gallery reads from the archive, at most.
 const GALLERY_MAX: u32 = 3000;
 const MARK_READ_DELAY: Duration = Duration::from_millis(1500);
+/// How long opening a conversation or thread waits for the service before showing what the
+/// archive has; the download goes on in the background.
+const SLOW_NETWORK: Duration = Duration::from_secs(5);
+/// How long Search → online waits for each workspace's directory.
+const DIRECTORY_WAIT: Duration = Duration::from_secs(15);
 /// A wall-clock jump bigger than this between two 15 s ticks means the PC was asleep.
 const RESUME_GAP: Duration = Duration::from_secs(45);
 /// Start of the error `send` returns when it queued the message instead (no connection).
@@ -237,6 +242,16 @@ pub struct MemberView {
     #[serde(flatten)]
     pub user: User,
     pub presence: Presence,
+}
+
+/// What Search → "online" found in one workspace's directory.
+#[derive(Debug, Clone, Serialize)]
+pub struct DirectoryView {
+    pub account_id: AccountId,
+    pub people: Vec<User>,
+    pub channels: Vec<DirectoryChannel>,
+    /// Why part of it could not be searched, if it could not.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -737,7 +752,10 @@ impl Engine {
         self.store.upsert_message(&m)?;
         if previous.is_none() {
             self.store.touch_channel(acc, &m.channel_id, m.ts)?;
-            if let Some(root) = &m.thread_root {
+            // Services that send the first message's new count with each reply (Slack) are not
+            // counted again here: the two events can come in either order.
+            let counted = self.service(acc).is_some_and(|s| s.reports_reply_counts());
+            if let Some(root) = m.thread_root.as_ref().filter(|_| !counted) {
                 self.store.bump_reply_count(acc, &m.channel_id, root)?;
                 if let Some(r) = self.store.get_message(acc, &m.channel_id, root)? {
                     self.emit_message(r)?;
@@ -1049,26 +1067,53 @@ impl Engine {
                     self.spawn(async move { me.fill_gap(acc, ch, svc, before, before_id, limit).await });
                 }
             }
-        } else {
-            if let Some(svc) = self.service(acc) {
-                let (oldest, oldest_id) = match local.first() {
-                    Some(a) => (Some(a.message.ts), Some(a.message.id.clone())),
-                    None => (before, before.and_then(|ts| self.store.message_id_at(acc, ch, ts).ok().flatten())),
-                };
-                let query = HistoryQuery { before: oldest, before_id: oldest_id, limit, ..Default::default() };
-                match svc.history(ch, query).await {
+        } else if let Some(svc) = self.service(acc) {
+            let (oldest, oldest_id) = match local.first() {
+                Some(a) => (Some(a.message.ts), Some(a.message.id.clone())),
+                None => (before, before.and_then(|ts| self.store.message_id_at(acc, ch, ts).ok().flatten())),
+            };
+            let query = HistoryQuery { before: oldest, before_id: oldest_id, limit, ..Default::default() };
+            // On a slow connection the conversation must not stay blank: after SLOW_NETWORK the
+            // archive is shown, and the download finishes in the background (the window then
+            // reloads the conversation, see `UiEvent::History`).
+            let late = Arc::new(AtomicBool::new(false));
+            let me = self.clone();
+            let (a, c, flag) = (acc.to_string(), ch.to_string(), late.clone());
+            let fetch = tokio::spawn(async move {
+                let added = match svc.history(&c, query).await {
                     Ok(remote) => {
                         if (remote.len() as u32) < limit {
-                            lock(&self.exhausted).insert(key);
+                            lock(&me.exhausted).insert((a.clone(), c.clone()));
                         }
                         if !remote.is_empty() {
-                            self.store_history(acc, ch, &remote).map_err(err)?;
-                            self.fill_users(acc, &svc, &remote).await;
-                            local = self.store.messages(acc, ch, before, limit).map_err(err)?;
+                            if let Err(e) = me.store_history(&a, &c, &remote) {
+                                tracing::warn!(account = %a, "history not stored: {e}");
+                            }
+                            me.fill_users(&a, &svc, &remote).await;
                         }
+                        !remote.is_empty()
                     }
-                    Err(e) => tracing::debug!(account = %acc, "remote history unavailable: {e}"),
+                    Err(e) => {
+                        tracing::debug!(account = %a, "remote history unavailable: {e}");
+                        false
+                    }
+                };
+                if added && flag.load(Ordering::SeqCst) {
+                    me.frontend.emit(UiEvent::History { account_id: a, channel_id: c });
                 }
+                added
+            });
+            let added = match tokio::time::timeout(SLOW_NETWORK, fetch).await {
+                Ok(Ok(added)) => added,
+                Ok(Err(_)) => false,
+                Err(_) => {
+                    late.store(true, Ordering::SeqCst);
+                    tracing::debug!(account = %acc, channel = %ch, "history slow: showing the archive meanwhile");
+                    false
+                }
+            };
+            if added {
+                local = self.store.messages(acc, ch, before, limit).map_err(err)?;
             }
         }
         // Thread replies from the same stretch of time, so the conversation shows what happened
@@ -1098,6 +1143,7 @@ impl Engine {
         limit: u32,
     ) {
         let mut added = 0;
+        let mut changed = 0;
         let mut pages = 0;
         while pages < MAX_GAP_PAGES {
             let query = HistoryQuery { before, before_id: before_id.clone(), limit, ..Default::default() };
@@ -1113,17 +1159,21 @@ impl Engine {
                 }
             };
             pages += 1;
-            let ids: Vec<String> = remote.iter().map(|m| m.id.clone()).collect();
-            let missing = match self.store.missing_messages(&acc, &ch, &ids) {
+            // Known messages are refreshed too: reactions, edits, previews and reply counts
+            // that changed while Agora was not listening.
+            let (missing, refreshed) = match self.store.refresh_messages(&remote) {
                 Ok(n) => n,
-                Err(_) => break,
+                Err(e) => {
+                    tracing::warn!(account = %acc, "history not stored: {e}");
+                    break;
+                }
             };
+            changed += refreshed;
             if missing == 0 {
                 break;
             }
-            if let Err(e) = self.store_history(&acc, &ch, &remote) {
-                tracing::warn!(account = %acc, "history not stored: {e}");
-                break;
+            if let Some(ts) = remote.iter().map(|m| m.ts).max() {
+                let _ = self.store.touch_channel(&acc, &ch, ts);
             }
             self.fill_users(&acc, &svc, &remote).await;
             added += missing;
@@ -1137,6 +1187,8 @@ impl Engine {
         }
         if added > 0 {
             tracing::info!(account = %acc, channel = %ch, added, "filled a gap in the archive");
+        }
+        if added > 0 || changed > 0 {
             self.frontend.emit(UiEvent::History { account_id: acc, channel_id: ch });
         }
     }
@@ -1206,14 +1258,40 @@ impl Engine {
         Ok(todos.into_iter().map(|(todo, about)| TodoView { todo, message: if about { views.next() } else { None } }).collect())
     }
 
-    pub async fn thread(&self, acc: &str, ch: &str, root: &str) -> Result<Vec<MessageView>, String> {
+    pub async fn thread(self: &Arc<Self>, acc: &str, ch: &str, root: &str) -> Result<Vec<MessageView>, String> {
         if let Some(svc) = self.service(acc) {
-            match svc.thread(ch, root).await {
-                Ok(remote) => {
-                    self.store.upsert_messages(&remote).map_err(err)?;
-                    self.fill_users(acc, &svc, &remote).await;
+            // As for conversations: after SLOW_NETWORK the archive's part of the thread is
+            // shown, and the rest arrives as message events when the download ends.
+            let late = Arc::new(AtomicBool::new(false));
+            let me = self.clone();
+            let (a, c, r, flag) = (acc.to_string(), ch.to_string(), root.to_string(), late.clone());
+            let fetch = tokio::spawn(async move {
+                match svc.thread(&c, &r).await {
+                    Ok(remote) => {
+                        if let Err(e) = me.store.upsert_messages(&remote) {
+                            tracing::warn!(account = %a, "thread not stored: {e}");
+                            return;
+                        }
+                        me.fill_users(&a, &svc, &remote).await;
+                        // The service listed the whole thread: its count is the truth.
+                        let replies = remote.iter().filter(|m| m.id != r && !m.deleted).count() as u32;
+                        let recount = me.store.set_reply_count(&a, &c, &r, replies).unwrap_or(false);
+                        let mut ids: Vec<String> = if flag.load(Ordering::SeqCst) { remote.into_iter().map(|m| m.id).collect() } else { vec![] };
+                        if recount && !ids.contains(&r) {
+                            ids.push(r);
+                        }
+                        for id in ids {
+                            if let Ok(Some(m)) = me.store.get_message(&a, &c, &id) {
+                                let _ = me.emit_message(m);
+                            }
+                        }
+                    }
+                    Err(e) => tracing::debug!(account = %a, "remote thread unavailable: {e}"),
                 }
-                Err(e) => tracing::debug!(account = %acc, "remote thread unavailable: {e}"),
+            });
+            if tokio::time::timeout(SLOW_NETWORK, fetch).await.is_err() {
+                late.store(true, Ordering::SeqCst);
+                tracing::debug!(account = %acc, channel = %ch, "thread slow: showing the archive meanwhile");
             }
         }
         let self_id = self.self_id(acc);
@@ -1222,10 +1300,11 @@ impl Engine {
         ))
     }
 
-    /// Every image in the archive of a conversation, newest first (the gallery in Details).
-    pub fn channel_images(&self, acc: &str, ch: &str) -> Result<Vec<MessageView>, String> {
+    /// Every message of a conversation's archive that shared a file or a link, newest first
+    /// (the Files panel: images, links, other files).
+    pub fn channel_shared(&self, acc: &str, ch: &str) -> Result<Vec<MessageView>, String> {
         let self_id = self.self_id(acc);
-        let found = self.store.image_messages(acc, ch, GALLERY_MAX).map_err(err)?;
+        let found = self.store.shared_messages(acc, ch, GALLERY_MAX).map_err(err)?;
         Ok(found.into_iter().map(|a| MessageView::new(a, self_id.as_deref())).collect())
     }
 
@@ -1772,12 +1851,15 @@ impl Engine {
     }
 
     /// Local archive search, newest first. `account` limits it to one account.
-    pub fn search(&self, query: &str, account: Option<&str>, limit: u32) -> Result<Vec<MessageView>, String> {
+    /// Searches the archive; `channel` (with `account`) keeps it to one conversation.
+    pub fn search(&self, query: &str, account: Option<&str>, channel: Option<&str>, limit: u32) -> Result<Vec<MessageView>, String> {
         let p = search::parse(query);
         if p.is_empty() {
             return Ok(vec![]);
         }
-        let channels = if p.in_.is_empty() {
+        let channels = if let (Some(acc), Some(ch)) = (account, channel) {
+            Some(vec![(acc.to_string(), ch.to_string())])
+        } else if p.in_.is_empty() {
             None
         } else {
             let wanted: Vec<String> = p.in_.iter().map(|s| s.to_lowercase()).collect();
@@ -1813,7 +1895,7 @@ impl Engine {
 
     /// Asks the services themselves (older history the archive does not have). Results are
     /// archived, so they are found locally next time. Accounts that cannot search are skipped.
-    pub async fn search_remote(&self, query: &str, account: Option<&str>, limit: u32) -> Result<Vec<MessageView>, String> {
+    pub async fn search_remote(&self, query: &str, account: Option<&str>, channel: Option<&str>, limit: u32) -> Result<Vec<MessageView>, String> {
         let targets: Vec<String> = match account {
             Some(a) => vec![a.to_string()],
             None => self.accounts().into_iter().filter(|a| a.enabled).map(|a| a.id).collect(),
@@ -1822,9 +1904,26 @@ impl Engine {
         let mut errors = Vec::new();
         for acc in targets {
             let Some(svc) = self.service(&acc) else { continue };
-            match svc.search(query, limit).await {
+            // One conversation: the service's own `in:` where it has one, and only its hits kept.
+            let scoped = match channel {
+                Some(ch) => {
+                    let c = self.store.get_channel(&acc, ch).map_err(err)?;
+                    let modifier = c.as_ref().and_then(|c| svc.search_in(c));
+                    Some(match modifier {
+                        Some(m) => format!("{query} {m}"),
+                        None => query.to_string(),
+                    })
+                }
+                None => None,
+            };
+            let q = scoped.as_deref().unwrap_or(query);
+            let wanted = if channel.is_some() { limit.max(100) } else { limit };
+            match svc.search(q, wanted).await {
                 Ok(mut msgs) => {
                     msgs.iter_mut().for_each(|m| m.account_id = acc.clone());
+                    if let Some(ch) = channel {
+                        msgs.retain(|m| m.channel_id == ch);
+                    }
                     self.store.upsert_messages(&msgs).map_err(err)?;
                     self.fill_users(&acc, &svc, &msgs).await;
                     for m in msgs {
@@ -1840,6 +1939,103 @@ impl Engine {
         }
         out.sort_by(|a, b| b.message.ts.cmp(&a.message.ts));
         Ok(out)
+    }
+
+    /// People and conversations in the workspaces' own directories (not only those you have
+    /// talked to or joined). Each account gets at most DIRECTORY_WAIT.
+    pub async fn find_online(&self, query: &str, account: Option<&str>, people: bool, channels: bool) -> Result<Vec<DirectoryView>, String> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(vec![]);
+        }
+        let targets: Vec<String> = match account {
+            Some(a) => vec![a.to_string()],
+            None => self.accounts().into_iter().filter(|a| a.enabled).map(|a| a.id).collect(),
+        };
+        let mut out = Vec::new();
+        for acc in targets {
+            let Some(svc) = self.service(&acc) else { continue };
+            let mut view = DirectoryView { account_id: acc.clone(), people: vec![], channels: vec![], error: None };
+            let mut errors = Vec::new();
+            if people {
+                match tokio::time::timeout(DIRECTORY_WAIT, svc.find_people(query, 30)).await {
+                    Ok(Ok(mut found)) => {
+                        let me = self.self_id(&acc);
+                        found.retain(|u| Some(&u.id) != me.as_ref());
+                        // Services search loosely (Slack's is fuzzy): keep only names that match.
+                        let mut found = people_matching(query, found);
+                        found.iter_mut().for_each(|u| u.account_id = acc.clone());
+                        // Known to the archive, so a direct conversation can be opened with them.
+                        if let Err(e) = self.store.upsert_users(&found) {
+                            tracing::warn!(account = %acc, "people not stored: {e}");
+                        }
+                        view.people = found;
+                    }
+                    Ok(Err(ServiceError::Unsupported)) => {}
+                    Ok(Err(e)) => errors.push(format!("people: {e}")),
+                    Err(_) => errors.push("people: no answer in time".into()),
+                }
+            }
+            if channels {
+                match tokio::time::timeout(DIRECTORY_WAIT, svc.find_channels(query, 30)).await {
+                    Ok(Ok(mut found)) => {
+                        for c in &mut found {
+                            c.joined = c.joined || self.store.get_channel(&acc, &c.id).ok().flatten().is_some();
+                        }
+                        view.channels = found;
+                    }
+                    Ok(Err(ServiceError::Unsupported)) => {}
+                    Ok(Err(e)) => errors.push(format!("channels: {e}")),
+                    Err(_) => errors.push("channels: no answer in time".into()),
+                }
+            }
+            if !errors.is_empty() {
+                view.error = Some(errors.join("; "));
+            }
+            out.push(view);
+        }
+        Ok(out)
+    }
+
+    /// Joins a conversation found in the directory; it then joins the sidebar.
+    pub async fn join_channel(&self, acc: &str, ch: &str) -> Result<String, String> {
+        let channel = self.connected(acc)?.join_channel(ch).await.map_err(|e| match e {
+            ServiceError::Unsupported => "This workspace cannot join conversations here.".to_string(),
+            e => e.to_string(),
+        })?;
+        let id = channel.id.clone();
+        self.store.upsert_channels(std::slice::from_ref(&channel)).map_err(err)?;
+        self.emit_channel(acc, &id).map_err(err)?;
+        Ok(id)
+    }
+
+    /// The latest messages of a conversation you are not in, to look at before joining.
+    /// Nothing is archived.
+    pub async fn preview_channel(&self, acc: &str, ch: &str) -> Result<Vec<MessageView>, String> {
+        let svc = self.connected(acc)?;
+        let query = HistoryQuery { limit: 30, ..Default::default() };
+        let mut msgs = svc.history(ch, query).await.map_err(err)?;
+        msgs.retain(|m| m.thread_root.is_none() || m.in_channel);
+        self.fill_users(acc, &svc, &msgs).await;
+        msgs.into_iter().map(|mut m| {
+            m.account_id = acc.to_string();
+            self.message_view(m).map_err(err)
+        }).collect()
+    }
+
+    /// Removes a link preview: for everyone from your own message where the service can,
+    /// otherwise the window hides it for you alone.
+    pub async fn remove_link_preview(&self, acc: &str, ch: &str, id: &str, preview_id: &str) -> Result<(), String> {
+        self.connected(acc)?.remove_link_preview(ch, id, preview_id).await.map_err(|e| match e {
+            ServiceError::Unsupported => "unsupported".to_string(),
+            e => e.to_string(),
+        })?;
+        if let Some(mut m) = self.store.get_message(acc, ch, id).map_err(err)? {
+            m.links.retain(|l| l.id != preview_id);
+            self.store.upsert_message(&m).map_err(err)?;
+            self.emit_message(m).map_err(err)?;
+        }
+        Ok(())
     }
 
     /// The signed-in user of an account, for the status bar.
@@ -2147,9 +2343,45 @@ impl Engine {
     }
 }
 
+/// The people whose name or handle has every word of the query at the start of one of its
+/// words (or inside the handle); whole-name starts first, the service's order otherwise.
+fn people_matching(query: &str, people: Vec<User>) -> Vec<User> {
+    let words: Vec<String> = query.split_whitespace().map(|w| w.trim_start_matches('@').to_lowercase()).filter(|w| !w.is_empty()).collect();
+    if words.is_empty() {
+        return people;
+    }
+    let mut kept: Vec<(u8, User)> = people
+        .into_iter()
+        .filter_map(|u| {
+            let handle = u.name.to_lowercase();
+            let full = format!("{} {}", u.display_name, u.name).to_lowercase();
+            let parts: Vec<&str> = full.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).collect();
+            let all = words.iter().all(|w| handle.contains(w.as_str()) || parts.iter().any(|p| p.starts_with(w.as_str())));
+            if !all {
+                return None;
+            }
+            let joined = words.join(" ");
+            let rank = if u.display_name.to_lowercase().starts_with(&joined) || handle.starts_with(&joined) { 0 } else { 1 };
+            Some((rank, u))
+        })
+        .collect();
+    kept.sort_by_key(|(r, _)| *r);
+    kept.into_iter().map(|(_, u)| u).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn people_search_keeps_only_matching_names() {
+        let p = |id: &str, name: &str, display: &str| User { account_id: "a".into(), id: id.into(), name: name.into(), display_name: display.into(), avatar_url: None, is_bot: false };
+        let found = people_matching("ann", vec![p("1", "jo", "Joanne Smith"), p("2", "bob", "Bob Annis"), p("3", "ann.lee", "Ann Lee"), p("4", "xyz", "Marco Rossi")]);
+        let ids: Vec<&str> = found.iter().map(|u| u.id.as_str()).collect();
+        assert_eq!(ids, ["3", "2"]);
+        let found = people_matching("ann le", vec![p("2", "bob", "Bob Annis"), p("3", "ann.lee", "Ann Lee")]);
+        assert_eq!(found.len(), 1);
+    }
 
     fn msg(author: &str, mentions: &[&str], root: Option<&str>) -> Message {
         Message {

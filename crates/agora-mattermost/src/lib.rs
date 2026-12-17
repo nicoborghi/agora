@@ -750,6 +750,45 @@ impl Service for MattermostService {
         Ok(out)
     }
 
+    /// Everyone on the server the account can see (the same search as "Direct messages → +").
+    async fn find_people(&self, query: &str, limit: u32) -> SResult<Vec<User>> {
+        let body = json!({ "term": query, "allow_inactive": false, "limit": limit.min(100) });
+        let v = self.post_json("/users/search", body).await?;
+        Ok(v.as_array().into_iter().flatten().map(|u| convert::user(&self.account_id, u)).collect())
+    }
+
+    /// Public channels of each team, joined or not.
+    async fn find_channels(&self, query: &str, limit: u32) -> SResult<Vec<DirectoryChannel>> {
+        let (teams, names) = {
+            let st = self.st();
+            (st.teams.clone(), st.team_prefix.clone())
+        };
+        let term = query.trim_start_matches(['#', '~']);
+        let mut out = Vec::new();
+        for t in teams {
+            let v = self.post_json(&format!("/teams/{t}/channels/search"), json!({ "term": term })).await?;
+            for c in v.as_array().into_iter().flatten().filter(|c| c["delete_at"].as_i64().unwrap_or(0) == 0) {
+                out.push(DirectoryChannel {
+                    id: s(&c["id"]),
+                    name: convert::non_empty(&c["display_name"]).unwrap_or_else(|| s(&c["name"])),
+                    topic: s(&c["header"]),
+                    purpose: s(&c["purpose"]),
+                    members: None,
+                    joined: false,
+                    private: c["type"].as_str() == Some("P"),
+                    group: names.get(&t).cloned().unwrap_or_default(),
+                });
+            }
+        }
+        out.truncate(limit as usize);
+        Ok(out)
+    }
+
+    async fn join_channel(&self, channel_id: &str) -> SResult<Channel> {
+        self.post_json(&format!("/channels/{channel_id}/members"), json!({ "user_id": self.self_id() })).await?;
+        self.fetch_channel(channel_id).await
+    }
+
     async fn set_presence(&self, p: Presence) -> SResult<()> {
         let status = match p {
             Presence::Online => "online",
